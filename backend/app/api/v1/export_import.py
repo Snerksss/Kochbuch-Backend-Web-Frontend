@@ -1,0 +1,659 @@
+import asyncio
+import json
+import posixpath
+import re
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from io import BytesIO
+from typing import Literal
+
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import get_current_household, get_current_user
+from app.api.v1.recipes import _compute_total_time, _recipe_load_options
+from app.core.images import process_image_variants
+from app.core.s3 import StorageBackend, get_storage
+from app.db.seed import normalize_name
+from app.db.session import get_db
+from app.models.catalog import Equipment, Ingredient, Label
+from app.models.household import Household
+from app.models.image import StoredImage
+from app.models.recipe import (
+    Recipe,
+    RecipeEquipment,
+    RecipeIngredient,
+    RecipeLabel,
+    RecipeStep,
+    RecipeStepImage,
+    RecipeStepIngredient,
+)
+from app.models.user import User
+from app.services.pdf_export import build_cookbook_pdf
+
+router = APIRouter(prefix="/cookbook", tags=["cookbook-export-import"])
+
+# Hardened ZIP security limits (Zip-Bomb & Zip-Slip defense)
+MAX_ZIP_UPLOAD_BYTES = 50 * 1024 * 1024          # 50 MB compressed upload limit
+MAX_ZIP_ENTRIES = 500                            # max files inside archive
+MAX_MANIFEST_BYTES = 5 * 1024 * 1024             # 5 MB max for manifest.json
+MAX_SINGLE_ENTRY_BYTES = 10 * 1024 * 1024        # 10 MB max uncompressed per entry
+MAX_TOTAL_UNCOMPRESSED_BYTES = 100 * 1024 * 1024 # 100 MB total uncompressed across archive
+MAX_COMPRESSION_RATIO = 100.0                    # reject >100:1 compression ratio (classic zip bomb)
+READ_CHUNK_SIZE = 64 * 1024
+ALLOWED_IMAGE_RE = re.compile(r"^images/[A-Za-z0-9._-]+\.(webp|png|jpg|jpeg)$", re.IGNORECASE)
+
+
+# ---------------- MANIFEST SCHEMAS ---------------- #
+
+
+class ExportLabelItem(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    color: str = Field(default="#d97706", max_length=32)
+
+
+class ExportIngredientItem(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    is_pantry_staple: bool = False
+
+
+class ExportRecipeIngredient(BaseModel):
+    ref: str = Field(min_length=1, max_length=64)
+    ingredient_name: str = Field(min_length=1, max_length=120)
+    is_pantry_staple: bool = False
+    amount: float = Field(gt=0)
+    unit: str = Field(min_length=1, max_length=40)
+    note: str | None = Field(default=None, max_length=200)
+    sort_order: int = 0
+
+
+class ExportStepIngredient(BaseModel):
+    recipe_ingredient_ref: str = Field(min_length=1, max_length=64)
+    allocation_mode: Literal["percent", "amount"] = "percent"
+    allocation_value: float = Field(gt=0)
+    placeholder_key: str = Field(min_length=1, max_length=64)
+
+
+class ExportStep(BaseModel):
+    step_number: int = Field(ge=1)
+    title: str | None = Field(default=None, max_length=160)
+    instruction: str = ""
+    duration_minutes: int | None = Field(default=None, ge=0)
+    duration_type: Literal["active", "passive"] = "active"
+    step_ingredients: list[ExportStepIngredient] = Field(default_factory=list)
+    image_files: list[str] = Field(default_factory=list)
+
+
+class ExportRecipe(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+    status: Literal["draft", "published"] = "published"
+    cover_image_file: str | None = None
+    yield_type: Literal["servings", "count"] = "servings"
+    yield_value: float = Field(default=4.0, gt=0)
+    yield_unit: str = Field(default="Personen", min_length=1, max_length=60)
+    difficulty: Literal["easy", "medium", "hard"] = "medium"
+    time_mode: Literal["manual", "auto"] = "auto"
+    prep_time_minutes: int | None = Field(default=None, ge=0)
+    cook_time_minutes: int | None = Field(default=None, ge=0)
+    total_time_minutes: int | None = Field(default=None, ge=0)
+    labels: list[ExportLabelItem] = Field(default_factory=list)
+    equipment: list[str] = Field(default_factory=list)
+    ingredients: list[ExportRecipeIngredient] = Field(default_factory=list)
+    steps: list[ExportStep] = Field(default_factory=list)
+
+
+class CookbookManifest(BaseModel):
+    format_version: int = 1
+    exported_at: str
+    household_name: str
+    recipes: list[ExportRecipe] = Field(default_factory=list)
+
+
+class ImportResultResponse(BaseModel):
+    imported_recipes: int
+    imported_images: int
+    created_ingredients: int
+    created_labels: int
+    created_equipment: int
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", name.strip().lower()).strip("-")
+    return cleaned or "kochbuch"
+
+
+async def _load_household_recipes(db: AsyncSession, household_id: str) -> list[Recipe]:
+    stmt = (
+        select(Recipe)
+        .options(*_recipe_load_options())
+        .where(Recipe.household_id == household_id)
+        .order_by(Recipe.title.asc())
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def _fetch_images_map(
+    db: AsyncSession,
+    storage: StorageBackend,
+    image_ids: set[str],
+    variant: Literal["medium", "large"] = "medium",
+) -> dict[str, bytes]:
+    if not image_ids:
+        return {}
+    rows = (
+        await db.execute(select(StoredImage).where(StoredImage.id.in_(image_ids)))
+    ).scalars().all()
+    result: dict[str, bytes] = {}
+    for img in rows:
+        key = img.s3_key_large if variant == "large" else img.s3_key_medium
+        try:
+            data, _ = await storage.get_object(key)
+            result[img.id] = data
+        except Exception:
+            continue
+    return result
+
+
+# ---------------- PDF EXPORT ---------------- #
+
+
+@router.get("/export/pdf")
+async def export_cookbook_pdf(
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> Response:
+    recipes = await _load_household_recipes(db, household.id)
+    published_or_all = [r for r in recipes if r.status == "published"] or recipes
+
+    image_ids: set[str] = set()
+    for r in published_or_all:
+        if r.cover_image_id:
+            image_ids.add(r.cover_image_id)
+        for st in r.steps:
+            for st_img in st.images:
+                image_ids.add(st_img.image_id)
+
+    images_map = await _fetch_images_map(db, storage, image_ids, variant="medium")
+    pdf_bytes = await asyncio.to_thread(
+        build_cookbook_pdf,
+        household.name,
+        published_or_all,
+        images_map,
+    )
+
+    filename = f"kochbuch-{_safe_filename(household.name)}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------- TECHNICAL ZIP EXPORT ---------------- #
+
+
+@router.get("/export/zip")
+async def export_cookbook_zip(
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> Response:
+    recipes = await _load_household_recipes(db, household.id)
+
+    image_ids: set[str] = set()
+    export_recipes: list[ExportRecipe] = []
+    for r in recipes:
+        cover_file = f"images/{r.cover_image_id}.webp" if r.cover_image_id else None
+        if r.cover_image_id:
+            image_ids.add(r.cover_image_id)
+
+        ing_list: list[ExportRecipeIngredient] = []
+        for ri in sorted(r.ingredients, key=lambda x: x.sort_order):
+            ing_list.append(
+                ExportRecipeIngredient(
+                    ref=ri.id,
+                    ingredient_name=ri.ingredient.name,
+                    is_pantry_staple=ri.ingredient.is_pantry_staple,
+                    amount=ri.amount,
+                    unit=ri.unit,
+                    note=ri.note,
+                    sort_order=ri.sort_order,
+                )
+            )
+
+        step_list: list[ExportStep] = []
+        for st in sorted(r.steps, key=lambda x: x.step_number):
+            st_img_files: list[str] = []
+            for st_img in sorted(st.images, key=lambda x: x.sort_order):
+                image_ids.add(st_img.image_id)
+                st_img_files.append(f"images/{st_img.image_id}.webp")
+
+            step_list.append(
+                ExportStep(
+                    step_number=st.step_number,
+                    title=st.title,
+                    instruction=st.instruction,
+                    duration_minutes=st.duration_minutes,
+                    duration_type=st.duration_type,  # type: ignore[arg-type]
+                    step_ingredients=[
+                        ExportStepIngredient(
+                            recipe_ingredient_ref=si.recipe_ingredient_id,
+                            allocation_mode=si.allocation_mode,  # type: ignore[arg-type]
+                            allocation_value=si.allocation_value,
+                            placeholder_key=si.placeholder_key,
+                        )
+                        for si in st.step_ingredients
+                    ],
+                    image_files=st_img_files,
+                )
+            )
+
+        export_recipes.append(
+            ExportRecipe(
+                title=r.title,
+                description=r.description,
+                status=r.status,  # type: ignore[arg-type]
+                cover_image_file=cover_file,
+                yield_type=r.yield_type,  # type: ignore[arg-type]
+                yield_value=r.yield_value,
+                yield_unit=r.yield_unit,
+                difficulty=r.difficulty,  # type: ignore[arg-type]
+                time_mode=r.time_mode,  # type: ignore[arg-type]
+                prep_time_minutes=r.prep_time_minutes,
+                cook_time_minutes=r.cook_time_minutes,
+                total_time_minutes=_compute_total_time(r),
+                labels=[
+                    ExportLabelItem(name=link.label.name, color=link.label.color)
+                    for link in r.label_links
+                ],
+                equipment=[link.equipment.name for link in r.equipment_links],
+                ingredients=ing_list,
+                steps=step_list,
+            )
+        )
+
+    manifest = CookbookManifest(
+        format_version=1,
+        exported_at=datetime.now(timezone.utc).isoformat(),
+        household_name=household.name,
+        recipes=export_recipes,
+    )
+
+    images_map = await _fetch_images_map(db, storage, image_ids, variant="large")
+
+    zip_buf = BytesIO()
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", manifest.model_dump_json(indent=2))
+        for img_id, data in images_map.items():
+            zf.writestr(f"images/{img_id}.webp", data)
+
+    filename = f"kochbuch-{_safe_filename(household.name)}-backup.zip"
+    return Response(
+        content=zip_buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------------- HARDENED TECHNICAL BULK ZIP IMPORT ---------------- #
+
+
+def _validate_and_extract_zip(raw_zip: bytes) -> tuple[CookbookManifest, dict[str, bytes]]:
+    """
+    Strictly validates a ZIP archive against:
+    - Zip-Bombs (declared + streamed decompressed byte limits + compression ratio)
+    - Zip-Slip / Path Traversal & Symlinks
+    - Entry count flooding
+    - Disallowed file types
+    """
+    try:
+        zf = zipfile.ZipFile(BytesIO(raw_zip), mode="r")
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ungültige oder beschädigte ZIP-Datei",
+        ) from exc
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) == 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ZIP-Archiv ist leer")
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Zu viele Einträge im ZIP-Archiv (max. {MAX_ZIP_ENTRIES})",
+            )
+
+        total_uncompressed = 0
+        manifest_bytes: bytes | None = None
+        image_files: dict[str, bytes] = {}
+
+        for info in infos:
+            name = info.filename
+            # Reject directory traversal, backslashes, absolute paths, drive letters
+            if (
+                "\\" in name
+                or name.startswith("/")
+                or ".." in name.split("/")
+                or ":" in name
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Ungültiger Dateipfad im ZIP-Archiv (Path Traversal erkannt)",
+                )
+
+            # Reject symlinks (UNIX mode 0o120000)
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Symlinks im ZIP-Archiv sind nicht erlaubt",
+                )
+
+            if info.is_dir():
+                continue
+
+            normalized = posixpath.normpath(name)
+            if normalized != "manifest.json" and not ALLOWED_IMAGE_RE.match(normalized):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Nicht erlaubte Datei im ZIP-Archiv: {normalized}",
+                )
+
+            max_for_entry = MAX_MANIFEST_BYTES if normalized == "manifest.json" else MAX_SINGLE_ENTRY_BYTES
+            if info.file_size > max_for_entry:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Datei im ZIP-Archiv überschreitet das Größenlimit",
+                )
+
+            # Check declared compression ratio first
+            if info.compress_size > 0 and (info.file_size / info.compress_size) > MAX_COMPRESSION_RATIO:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Verdächtige Kompressionsrate erkannt (mögliche ZIP-Bombe)",
+                )
+
+            # Stream-read in bounded chunks so spoofed headers cannot bypass limits
+            out = BytesIO()
+            entry_read = 0
+            with zf.open(info, "r") as stream:
+                while True:
+                    chunk = stream.read(READ_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    entry_read += len(chunk)
+                    total_uncompressed += len(chunk)
+                    if entry_read > max_for_entry or total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Entpacktes ZIP-Archiv überschreitet Sicherheitslimit (ZIP-Bomben-Schutz)",
+                        )
+                    if info.compress_size > 0 and (entry_read / info.compress_size) > MAX_COMPRESSION_RATIO:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Verdächtige Kompressionsrate beim Entpacken erkannt (ZIP-Bomben-Schutz)",
+                        )
+                    out.write(chunk)
+
+            if normalized == "manifest.json":
+                manifest_bytes = out.getvalue()
+            else:
+                image_files[normalized] = out.getvalue()
+
+    if manifest_bytes is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="manifest.json fehlt im ZIP-Archiv",
+        )
+
+    try:
+        parsed = json.loads(manifest_bytes.decode("utf-8"))
+        manifest = CookbookManifest.model_validate(parsed)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="manifest.json hat ein ungültiges Format",
+        ) from exc
+
+    return manifest, image_files
+
+
+@router.post("/import/zip", response_model=ImportResultResponse, status_code=status.HTTP_201_CREATED)
+async def import_cookbook_zip(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+    storage: StorageBackend = Depends(get_storage),
+) -> ImportResultResponse:
+    raw = await file.read(MAX_ZIP_UPLOAD_BYTES + 1)
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Leere Datei")
+    if len(raw) > MAX_ZIP_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="ZIP-Datei ist zu groß (max. 50 MB)",
+        )
+
+    manifest, raw_images = await asyncio.to_thread(_validate_and_extract_zip, raw)
+
+    # Pre-load existing catalog maps for this household + global defaults
+    ing_rows = (
+        await db.execute(
+            select(Ingredient).where(
+                or_(Ingredient.household_id.is_(None), Ingredient.household_id == household.id)
+            )
+        )
+    ).scalars().all()
+    ing_by_norm: dict[str, Ingredient] = {i.normalized_name: i for i in ing_rows}
+
+    lbl_rows = (
+        await db.execute(
+            select(Label).where(
+                or_(Label.household_id.is_(None), Label.household_id == household.id)
+            )
+        )
+    ).scalars().all()
+    lbl_by_norm: dict[str, Label] = {l.normalized_name: l for l in lbl_rows}
+
+    eq_rows = (
+        await db.execute(
+            select(Equipment).where(
+                or_(Equipment.household_id.is_(None), Equipment.household_id == household.id)
+            )
+        )
+    ).scalars().all()
+    eq_by_norm: dict[str, Equipment] = {e.normalized_name: e for e in eq_rows}
+
+    # Re-encode & store referenced images safely through Pillow (prevents image bombs / polyglots)
+    referenced_images: set[str] = set()
+    for r_in in manifest.recipes:
+        if r_in.cover_image_file:
+            referenced_images.add(r_in.cover_image_file)
+        for st_in in r_in.steps:
+            for f in st_in.image_files:
+                referenced_images.add(f)
+
+    file_to_image_id: dict[str, str] = {}
+    imported_images = 0
+    for img_path in referenced_images:
+        img_raw = raw_images.get(img_path)
+        if not img_raw:
+            continue
+        try:
+            processed = await asyncio.to_thread(process_image_variants, img_raw)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Ungültiges Bild im Archiv: {img_path}",
+            ) from exc
+
+        new_img_id = str(uuid.uuid4())
+        prefix = f"{household.id}/{new_img_id}"
+        k_thumb = f"{prefix}/thumb.webp"
+        k_med = f"{prefix}/medium.webp"
+        k_large = f"{prefix}/large.webp"
+        await asyncio.gather(
+            storage.put_object(k_thumb, processed.thumb, processed.mime_type),
+            storage.put_object(k_med, processed.medium, processed.mime_type),
+            storage.put_object(k_large, processed.large, processed.mime_type),
+        )
+        db.add(
+            StoredImage(
+                id=new_img_id,
+                household_id=household.id,
+                uploaded_by=user.id,
+                s3_key_thumb=k_thumb,
+                s3_key_medium=k_med,
+                s3_key_large=k_large,
+                mime_type=processed.mime_type,
+                width=processed.width,
+                height=processed.height,
+            )
+        )
+        file_to_image_id[img_path] = new_img_id
+        imported_images += 1
+
+    created_ings = 0
+    created_lbls = 0
+    created_eqs = 0
+
+    for r_in in manifest.recipes:
+        recipe = Recipe(
+            household_id=household.id,
+            created_by=user.id,
+            status=r_in.status,
+            title=r_in.title.strip(),
+            description=r_in.description.strip() if r_in.description else None,
+            cover_image_id=file_to_image_id.get(r_in.cover_image_file) if r_in.cover_image_file else None,
+            yield_type=r_in.yield_type,
+            yield_value=r_in.yield_value,
+            yield_unit=r_in.yield_unit.strip(),
+            difficulty=r_in.difficulty,
+            time_mode=r_in.time_mode,
+            prep_time_minutes=r_in.prep_time_minutes,
+            cook_time_minutes=r_in.cook_time_minutes,
+            total_time_minutes=r_in.total_time_minutes,
+        )
+
+        # Labels
+        label_links: list[RecipeLabel] = []
+        seen_lbl_ids: set[str] = set()
+        for l_in in r_in.labels:
+            norm = normalize_name(l_in.name)
+            lbl = lbl_by_norm.get(norm)
+            if not lbl:
+                lbl = Label(
+                    household_id=household.id,
+                    name=l_in.name.strip(),
+                    normalized_name=norm,
+                    color=l_in.color.strip(),
+                    is_default=False,
+                )
+                db.add(lbl)
+                await db.flush()
+                lbl_by_norm[norm] = lbl
+                created_lbls += 1
+            if lbl.id not in seen_lbl_ids:
+                seen_lbl_ids.add(lbl.id)
+                label_links.append(RecipeLabel(label_id=lbl.id))
+        recipe.label_links = label_links
+
+        # Equipment
+        eq_links: list[RecipeEquipment] = []
+        seen_eq_ids: set[str] = set()
+        for eq_name in r_in.equipment:
+            norm = normalize_name(eq_name)
+            eq = eq_by_norm.get(norm)
+            if not eq:
+                eq = Equipment(
+                    household_id=household.id,
+                    name=eq_name.strip(),
+                    normalized_name=norm,
+                    is_default=False,
+                )
+                db.add(eq)
+                await db.flush()
+                eq_by_norm[norm] = eq
+                created_eqs += 1
+            if eq.id not in seen_eq_ids:
+                seen_eq_ids.add(eq.id)
+                eq_links.append(RecipeEquipment(equipment_id=eq.id))
+        recipe.equipment_links = eq_links
+
+        # Ingredients
+        ref_map: dict[str, RecipeIngredient] = {}
+        new_ings: list[RecipeIngredient] = []
+        for idx, ri_in in enumerate(r_in.ingredients):
+            norm = normalize_name(ri_in.ingredient_name)
+            ing = ing_by_norm.get(norm)
+            if not ing:
+                ing = Ingredient(
+                    household_id=household.id,
+                    name=ri_in.ingredient_name.strip(),
+                    normalized_name=norm,
+                    is_pantry_staple=ri_in.is_pantry_staple,
+                )
+                db.add(ing)
+                await db.flush()
+                ing_by_norm[norm] = ing
+                created_ings += 1
+            ri = RecipeIngredient(
+                ingredient_id=ing.id,
+                amount=ri_in.amount,
+                unit=ri_in.unit.strip(),
+                note=ri_in.note.strip() if ri_in.note else None,
+                sort_order=ri_in.sort_order if ri_in.sort_order else idx,
+            )
+            new_ings.append(ri)
+            ref_map[ri_in.ref] = ri
+        recipe.ingredients = new_ings
+
+        # Steps
+        new_steps: list[RecipeStep] = []
+        for st_in in r_in.steps:
+            st = RecipeStep(
+                step_number=st_in.step_number,
+                title=st_in.title.strip() if st_in.title else None,
+                instruction=st_in.instruction,
+                duration_minutes=st_in.duration_minutes,
+                duration_type=st_in.duration_type,
+            )
+            st.step_ingredients = [
+                RecipeStepIngredient(
+                    recipe_ingredient=ref_map[si_in.recipe_ingredient_ref],
+                    allocation_mode=si_in.allocation_mode,
+                    allocation_value=si_in.allocation_value,
+                    placeholder_key=si_in.placeholder_key,
+                )
+                for si_in in st_in.step_ingredients
+                if si_in.recipe_ingredient_ref in ref_map
+            ]
+            st.images = [
+                RecipeStepImage(image_id=file_to_image_id[f], sort_order=img_idx)
+                for img_idx, f in enumerate(st_in.image_files)
+                if f in file_to_image_id
+            ]
+            new_steps.append(st)
+        recipe.steps = new_steps
+
+        if recipe.time_mode == "auto":
+            recipe.total_time_minutes = _compute_total_time(recipe)
+
+        db.add(recipe)
+
+    await db.commit()
+
+    return ImportResultResponse(
+        imported_recipes=len(manifest.recipes),
+        imported_images=imported_images,
+        created_ingredients=created_ings,
+        created_labels=created_lbls,
+        created_equipment=created_eqs,
+    )

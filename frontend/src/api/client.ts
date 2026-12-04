@@ -1,0 +1,277 @@
+import type {
+  Equipment,
+  Household,
+  HouseholdMember,
+  Ingredient,
+  IngredientFilterMode,
+  InviteResponse,
+  Label,
+  RecipeDetail,
+  RecipePayload,
+  RecipeSummary,
+  TokenResponse,
+  UploadedImage,
+  User,
+} from "../types";
+
+const ACCESS_TOKEN_KEY = "rezepte_access_token";
+const HOUSEHOLD_ID_KEY = "rezepte_household_id";
+
+export function getStoredToken(): string | null {
+  return localStorage.getItem(ACCESS_TOKEN_KEY);
+}
+
+export function setStoredToken(token: string | null): void {
+  if (token) {
+    localStorage.setItem(ACCESS_TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(ACCESS_TOKEN_KEY);
+  }
+}
+
+export function getStoredHouseholdId(): string | null {
+  return localStorage.getItem(HOUSEHOLD_ID_KEY);
+}
+
+export function setStoredHouseholdId(id: string | null): void {
+  if (id) {
+    localStorage.setItem(HOUSEHOLD_ID_KEY, id);
+  } else {
+    localStorage.removeItem(HOUSEHOLD_ID_KEY);
+  }
+}
+
+let refreshPromise: Promise<string | null> | null = null;
+
+async function tryRefreshAccessToken(): Promise<string | null> {
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = (async () => {
+    try {
+      const resp = await fetch("/api/v1/auth/refresh", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        setStoredToken(null);
+        return null;
+      }
+      const data: TokenResponse = await resp.json();
+      setStoredToken(data.access_token);
+      return data.access_token;
+    } catch {
+      return null;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+  return refreshPromise;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  retryOn401 = true
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  const token = getStoredToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  const hhId = getStoredHouseholdId();
+  if (hhId) {
+    headers.set("X-Household-Id", hhId);
+  }
+  if (!(options.body instanceof FormData) && options.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const resp = await fetch(`/api/v1${path}`, {
+    ...options,
+    headers,
+    credentials: "include",
+  });
+
+  if (resp.status === 401 && retryOn401 && !path.startsWith("/auth/")) {
+    const newToken = await tryRefreshAccessToken();
+    if (newToken) {
+      return request<T>(path, options, false);
+    }
+  }
+
+  if (!resp.ok) {
+    let detail = `Fehler (${resp.status})`;
+    try {
+      const errBody = await resp.json();
+      if (errBody?.detail) {
+        detail = typeof errBody.detail === "string" ? errBody.detail : JSON.stringify(errBody.detail);
+      }
+    } catch {
+      // ignore json parse error
+    }
+    throw new ApiError(resp.status, detail);
+  }
+
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  return resp.json() as Promise<T>;
+}
+
+export interface RecipeListParams {
+  q?: string;
+  status?: "published" | "draft" | "all";
+  label_ids?: string[];
+  equipment_ids?: string[];
+  ingredient_ids?: string[];
+  ingredient_mode?: IngredientFilterMode;
+  ignore_pantry_staples?: boolean;
+  difficulty?: string;
+  max_time?: number;
+  min_rating?: number;
+}
+
+export const api = {
+  // Auth
+  register: (body: {
+    email: string;
+    password: string;
+    display_name: string;
+    household_name?: string;
+  }) => request<TokenResponse>("/auth/register", { method: "POST", body: JSON.stringify(body) }, false),
+
+  login: (body: { email: string; password: string }) =>
+    request<TokenResponse>("/auth/login", { method: "POST", body: JSON.stringify(body) }, false),
+
+  logout: () => request<void>("/auth/logout", { method: "POST" }),
+  logoutAll: () => request<void>("/auth/logout-all", { method: "POST" }),
+  me: () => request<User>("/auth/me"),
+  updateProfile: (body: {
+    display_name?: string;
+    email?: string;
+    avatar_image_id?: string | null;
+    current_password?: string;
+  }) => request<User>("/auth/me", { method: "PATCH", body: JSON.stringify(body) }),
+  changePassword: (body: {
+    current_password: string;
+    new_password: string;
+    logout_other_sessions?: boolean;
+  }) => request<void>("/auth/me/password", { method: "PUT", body: JSON.stringify(body) }),
+
+  // Households
+  listHouseholds: () => request<Household[]>("/households"),
+  createHousehold: (name: string) =>
+    request<Household>("/households", { method: "POST", body: JSON.stringify({ name }) }),
+  listMembers: (householdId: string) =>
+    request<HouseholdMember[]>(`/households/${householdId}/members`),
+  createInvite: (householdId: string) =>
+    request<InviteResponse>(`/households/${householdId}/invites`, { method: "POST" }),
+  joinHousehold: (invite_code: string) =>
+    request<Household>("/households/join", {
+      method: "POST",
+      body: JSON.stringify({ invite_code }),
+    }),
+  removeMember: (householdId: string, userId: string) =>
+    request<void>(`/households/${householdId}/members/${userId}`, { method: "DELETE" }),
+
+  // Catalog
+  listIngredients: (q?: string) => {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+    return request<Ingredient[]>(`/catalog/ingredients${qs}`);
+  },
+  createIngredient: (name: string, is_pantry_staple = false) =>
+    request<Ingredient>("/catalog/ingredients", {
+      method: "POST",
+      body: JSON.stringify({ name, is_pantry_staple }),
+    }),
+
+  listLabels: () => request<Label[]>("/catalog/labels"),
+  createLabel: (name: string, color: string) =>
+    request<Label>("/catalog/labels", { method: "POST", body: JSON.stringify({ name, color }) }),
+  deleteLabel: (id: string) => request<void>(`/catalog/labels/${id}`, { method: "DELETE" }),
+
+  listEquipment: () => request<Equipment[]>("/catalog/equipment"),
+  createEquipment: (name: string) =>
+    request<Equipment>("/catalog/equipment", { method: "POST", body: JSON.stringify({ name }) }),
+  deleteEquipment: (id: string) => request<void>(`/catalog/equipment/${id}`, { method: "DELETE" }),
+
+  // Recipes
+  listRecipes: (params: RecipeListParams = {}) => {
+    const sp = new URLSearchParams();
+    if (params.q) sp.set("q", params.q);
+    if (params.status) sp.set("status", params.status);
+    params.label_ids?.forEach((id) => sp.append("label_ids", id));
+    params.equipment_ids?.forEach((id) => sp.append("equipment_ids", id));
+    params.ingredient_ids?.forEach((id) => sp.append("ingredient_ids", id));
+    if (params.ingredient_mode) sp.set("ingredient_mode", params.ingredient_mode);
+    if (params.ignore_pantry_staples) sp.set("ignore_pantry_staples", "true");
+    if (params.difficulty) sp.set("difficulty", params.difficulty);
+    if (params.max_time) sp.set("max_time", String(params.max_time));
+    if (params.min_rating) sp.set("min_rating", String(params.min_rating));
+    const qs = sp.toString();
+    return request<RecipeSummary[]>(`/recipes${qs ? `?${qs}` : ""}`);
+  },
+  getRecipe: (id: string) => request<RecipeDetail>(`/recipes/${id}`),
+  createRecipe: (payload: RecipePayload) =>
+    request<RecipeDetail>("/recipes", { method: "POST", body: JSON.stringify(payload) }),
+  updateRecipe: (id: string, payload: Partial<RecipePayload>) =>
+    request<RecipeDetail>(`/recipes/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
+  deleteRecipe: (id: string) => request<void>(`/recipes/${id}`, { method: "DELETE" }),
+  rateRecipe: (id: string, rating: number) =>
+    request<{ recipe_id: string; my_rating: number; average_rating: number; rating_count: number }>(
+      `/recipes/${id}/rating`,
+      { method: "PUT", body: JSON.stringify({ rating }) }
+    ),
+
+  // Images
+  uploadImage: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request<UploadedImage>("/images", { method: "POST", body: fd });
+  },
+  deleteImage: (id: string) => request<void>(`/images/${id}`, { method: "DELETE" }),
+
+  // Cookbook Export & Import
+  downloadCookbookFile: async (type: "pdf" | "zip"): Promise<{ blob: Blob; filename: string }> => {
+    const headers = new Headers();
+    const token = getStoredToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const hhId = getStoredHouseholdId();
+    if (hhId) headers.set("X-Household-Id", hhId);
+
+    const resp = await fetch(`/api/v1/cookbook/export/${type}`, {
+      method: "GET",
+      headers,
+      credentials: "include",
+    });
+    if (!resp.ok) {
+      throw new ApiError(resp.status, `Export fehlgeschlagen (${resp.status})`);
+    }
+    const cd = resp.headers.get("Content-Disposition") ?? "";
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename = match?.[1] ?? `kochbuch.${type}`;
+    const blob = await resp.blob();
+    return { blob, filename };
+  },
+
+  importCookbookZip: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request<{
+      imported_recipes: number;
+      imported_images: number;
+      created_ingredients: number;
+      created_labels: number;
+      created_equipment: number;
+    }>("/cookbook/import/zip", { method: "POST", body: fd });
+  },
+};

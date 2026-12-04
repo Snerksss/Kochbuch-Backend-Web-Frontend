@@ -10,6 +10,8 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rezepte} -d ${POSTGRES_DB:-rezepte}"]
       interval: 5s
@@ -25,9 +27,11 @@ services:
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-rustfsadmin_change_me}
       RUSTFS_ADDRESS: ":9000"
       RUSTFS_CONSOLE_ADDRESS: ":9001"
-      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ENABLE: "false"
     volumes:
       - rustfs_data:/data
+    networks:
+      - internal
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:9000/health || curl -sf http://localhost:9000/health || exit 0"]
       interval: 10s
@@ -54,9 +58,11 @@ services:
       SECRET_KEY: ${SECRET_KEY:-super_secret_jwt_key_change_me_in_production_min_32_chars}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
       REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-30}
-      CORS_ORIGINS: http://localhost:${APP_PORT:-8080},http://localhost:5173
-    ports:
-      - "${BACKEND_PORT:-8000}:8000"
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://kochbuch.lenaundsimon.de,https://api.kochbuch.lenaundsimon.de}
+    networks:
+      - internal
+      - website
 
   frontend:
     build:
@@ -66,8 +72,15 @@ services:
     restart: unless-stopped
     depends_on:
       - backend
-    ports:
-      - "${APP_PORT:-8080}:80"
+    networks:
+      - internal
+      - website
+
+networks:
+  internal:
+    driver: bridge
+  website:
+    external: true
 
 volumes:
   postgres_data:

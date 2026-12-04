@@ -40,6 +40,8 @@ export function difficultyBadgeClass(diff: Difficulty): string {
   }
 }
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+
 export function getImageUrl(imageId: string, size: "thumb" | "medium" | "large" = "medium"): string {
-  return `/api/v1/images/${imageId}?size=${size}`;
+  return `${API_BASE}/api/v1/images/${imageId}?size=${size}`;
 }

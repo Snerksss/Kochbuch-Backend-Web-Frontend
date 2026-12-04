@@ -5,6 +5,8 @@ COPY .npmrc package.json package-lock.json* ./
 RUN npm install --registry=https://registry.npmjs.org/
 
 COPY . .
+ARG VITE_API_BASE_URL=""
+ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
 RUN npm run build
 
 FROM nginx:1.27-alpine

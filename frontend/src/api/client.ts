@@ -14,6 +14,7 @@ import type {
   User,
 } from "../types";
 
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
 const ACCESS_TOKEN_KEY = "rezepte_access_token";
 const HOUSEHOLD_ID_KEY = "rezepte_household_id";
 
@@ -47,7 +48,7 @@ async function tryRefreshAccessToken(): Promise<string | null> {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
     try {
-      const resp = await fetch("/api/v1/auth/refresh", {
+      const resp = await fetch(`${API_BASE}/api/v1/auth/refresh`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -95,7 +96,7 @@ async function request<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  const resp = await fetch(`/api/v1${path}`, {
+  const resp = await fetch(`${API_BASE}/api/v1${path}`, {
     ...options,
     headers,
     credentials: "include",
@@ -248,7 +249,7 @@ export const api = {
     const hhId = getStoredHouseholdId();
     if (hhId) headers.set("X-Household-Id", hhId);
 
-    const resp = await fetch(`/api/v1/cookbook/export/${type}`, {
+    const resp = await fetch(`${API_BASE}/api/v1/cookbook/export/${type}`, {
       method: "GET",
       headers,
       credentials: "include",

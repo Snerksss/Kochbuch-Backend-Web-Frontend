@@ -68,6 +68,8 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-https://api.kochbuch.lenaundsimon.de}
     container_name: rezepte-frontend
     restart: unless-stopped
     depends_on:

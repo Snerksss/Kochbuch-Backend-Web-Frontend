@@ -12,10 +12,40 @@ def _make_png_bytes(width: int = 800, height: int = 600) -> bytes:
     return buf.getvalue()
 
 
-async def _register_user(client: AsyncClient, email: str, name: str = "Max") -> dict:
+async def _register_user(
+    client: AsyncClient,
+    email: str,
+    name: str = "Max",
+    registration_key: str | None = None,
+    inviter_token: str | None = None,
+) -> dict:
+    key = registration_key
+    if key is None:
+        if inviter_token is not None:
+            key_resp = await client.get(
+                "/api/v1/auth/registration-key",
+                headers={"Authorization": f"Bearer {inviter_token}"},
+            )
+            assert key_resp.status_code == 200, key_resp.text
+            key = key_resp.json()["registration_key"]
+        else:
+            key = "admin"
+
+    val_resp = await client.post(
+        "/api/v1/auth/register/validate-key",
+        json={"registration_key": key},
+    )
+    assert val_resp.status_code == 200, val_resp.text
+    reg_token = val_resp.json()["registration_token"]
+
     resp = await client.post(
         "/api/v1/auth/register",
-        json={"email": email, "password": "secretpassword123", "display_name": name},
+        json={
+            "registration_token": reg_token,
+            "email": email,
+            "password": "secretpassword123",
+            "display_name": name,
+        },
     )
     assert resp.status_code == 201, resp.text
     return resp.json()
@@ -51,7 +81,7 @@ async def test_household_invite_and_shared_access(client: AsyncClient) -> None:
     assert inv.status_code == 201
     code = inv.json()["invite_code"]
 
-    u2 = await _register_user(client, "bob@example.com", "Bob")
+    u2 = await _register_user(client, "bob@example.com", "Bob", inviter_token=u1["access_token"])
     h2 = {"Authorization": f"Bearer {u2['access_token']}"}
     join = await client.post("/api/v1/households/join", json={"invite_code": code}, headers=h2)
     assert join.status_code == 200
@@ -255,7 +285,7 @@ async def test_image_upload_variants_and_auth_protection(client: AsyncClient) ->
     assert unauth.status_code == 401
 
     # Another user in a different household must be rejected (403)
-    u2 = await _register_user(client, "img2@example.com", "Img2")
+    u2 = await _register_user(client, "img2@example.com", "Img2", inviter_token=u1["access_token"])
     h2 = {"Authorization": f"Bearer {u2['access_token']}"}
     forbidden = await client.get(f"/api/v1/images/{img_id}?size=thumb", headers=h2)
     assert forbidden.status_code == 403
@@ -339,13 +369,13 @@ async def test_profile_update_password_change_and_one_time_24h_invite(client: As
     assert 23.5 <= delta_hours <= 24.5
 
     code = inv.json()["invite_code"]
-    u2 = await _register_user(client, "u2@example.com", "U2")
+    u2 = await _register_user(client, "u2@example.com", "U2", inviter_token=u1["access_token"])
     h2 = {"Authorization": f"Bearer {u2['access_token']}"}
     first_join = await client.post("/api/v1/households/join", json={"invite_code": code}, headers=h2)
     assert first_join.status_code == 200
 
     # Second user trying the same one-time code must be rejected
-    u3 = await _register_user(client, "u3@example.com", "U3")
+    u3 = await _register_user(client, "u3@example.com", "U3", inviter_token=u1["access_token"])
     h3 = {"Authorization": f"Bearer {u3['access_token']}"}
     second_join = await client.post("/api/v1/households/join", json={"invite_code": code}, headers=h3)
     assert second_join.status_code == 404
@@ -421,7 +451,7 @@ async def test_cookbook_pdf_zip_export_import_and_zip_bomb_defense(client: Async
     backup_zip = zip_resp.content
 
     # 3. Bulk Import into a fresh user's cookbook
-    u2 = await _register_user(client, "import2@example.com", "Importer")
+    u2 = await _register_user(client, "import2@example.com", "Importer", inviter_token=u1["access_token"])
     h2 = {"Authorization": f"Bearer {u2['access_token']}"}
     imp = await client.post(
         "/api/v1/cookbook/import/zip",
@@ -457,3 +487,179 @@ async def test_cookbook_pdf_zip_export_import_and_zip_bomb_defense(client: Async
         files={"file": ("bomb.zip", bomb_buf.getvalue(), "application/zip")},
     )
     assert bomb_resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_registration_one_time_key_lifecycle(client: AsyncClient) -> None:
+    # Unauthenticated access to registration-key endpoint must fail
+    assert (await client.get("/api/v1/auth/registration-key")).status_code == 401
+
+    # Register without registration_token fails validation (422)
+    no_tok = await client.post(
+        "/api/v1/auth/register",
+        json={"email": "nobody@example.com", "password": "secretpassword123", "display_name": "Nobody"},
+    )
+    assert no_tok.status_code == 422
+
+    # Register with invalid/fake registration_token fails (400)
+    bad_tok = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "registration_token": "not-a-valid-jwt",
+            "email": "nobody@example.com",
+            "password": "secretpassword123",
+            "display_name": "Nobody",
+        },
+    )
+    assert bad_tok.status_code == 400
+
+    # Validate unknown key fails (400)
+    bad_key = await client.post(
+        "/api/v1/auth/register/validate-key",
+        json={"registration_key": "DOES-NOT-EXIST"},
+    )
+    assert bad_key.status_code == 400
+
+    # Step 1: Validate initial key (trimmed + case-insensitive)
+    val_init = await client.post(
+        "/api/v1/auth/register/validate-key",
+        json={"registration_key": " Admin "},
+    )
+    assert val_init.status_code == 200
+    init_data = val_init.json()
+    assert init_data["registration_token"]
+    assert init_data["expires_at"]
+
+    # Step 2: Register User 1 with initial registration token
+    reg1 = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "registration_token": init_data["registration_token"],
+            "email": "user1@example.com",
+            "password": "secretpassword123",
+            "display_name": "User1",
+        },
+    )
+    assert reg1.status_code == 201, reg1.text
+    u1_headers = {"Authorization": f"Bearer {reg1.json()['access_token']}"}
+
+    # Initial key "admin" is now consumed and cannot be validated or reused
+    assert (
+        await client.post("/api/v1/auth/register/validate-key", json={"registration_key": "admin"})
+    ).status_code == 400
+    assert (
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "registration_token": init_data["registration_token"],
+                "email": "reuse@example.com",
+                "password": "secretpassword123",
+                "display_name": "Reuse",
+            },
+        )
+    ).status_code == 400
+
+    # User 1 sees their own personal one-time key
+    u1_key_resp = await client.get("/api/v1/auth/registration-key", headers=u1_headers)
+    assert u1_key_resp.status_code == 200
+    u1_key_info = u1_key_resp.json()
+    u1_key_1 = u1_key_info["registration_key"]
+    assert u1_key_1 != "admin"
+    assert u1_key_info["used_count"] == 0
+
+    # Validate User 1's key twice (simulating two people starting Step 1 concurrently)
+    val_a = (
+        await client.post("/api/v1/auth/register/validate-key", json={"registration_key": u1_key_1})
+    ).json()["registration_token"]
+    val_b = (
+        await client.post("/api/v1/auth/register/validate-key", json={"registration_key": u1_key_1})
+    ).json()["registration_token"]
+
+    # Duplicate email (409) must NOT consume the one-time key
+    dup_resp = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "registration_token": val_a,
+            "email": "user1@example.com",
+            "password": "secretpassword123",
+            "display_name": "Dup",
+        },
+    )
+    assert dup_resp.status_code == 409
+
+    # Register User 2 with val_a succeeds
+    reg2 = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "registration_token": val_a,
+            "email": "user2@example.com",
+            "password": "secretpassword123",
+            "display_name": "User2",
+        },
+    )
+    assert reg2.status_code == 201, reg2.text
+    u2_headers = {"Authorization": f"Bearer {reg2.json()['access_token']}"}
+
+    # Concurrent val_b using the already-consumed key must fail (400)
+    race_resp = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "registration_token": val_b,
+            "email": "user3@example.com",
+            "password": "secretpassword123",
+            "display_name": "User3",
+        },
+    )
+    assert race_resp.status_code == 400
+
+    # User 1 automatically received a new key and used_count == 1
+    u1_key_after = (await client.get("/api/v1/auth/registration-key", headers=u1_headers)).json()
+    u1_key_2 = u1_key_after["registration_key"]
+    assert u1_key_2 != u1_key_1
+    assert u1_key_after["used_count"] == 1
+
+    # User 2 has their own distinct active key (used_count == 0)
+    u2_key_info = (await client.get("/api/v1/auth/registration-key", headers=u2_headers)).json()
+    u2_key_1 = u2_key_info["registration_key"]
+    assert u2_key_1 != u1_key_2
+    assert u2_key_info["used_count"] == 0
+
+    # Both User 1's key and User 2's key work simultaneously (N users -> N active keys)
+    u3 = await _register_user(client, "user3@example.com", "User3", registration_key=u1_key_2)
+    u4 = await _register_user(client, "user4@example.com", "User4", registration_key=u2_key_1)
+    assert u3["user"]["email"] == "user3@example.com"
+    assert u4["user"]["email"] == "user4@example.com"
+
+    # Manual regeneration revokes old key (even if already validated in Step 1)
+    u1_key_3 = (await client.get("/api/v1/auth/registration-key", headers=u1_headers)).json()[
+        "registration_key"
+    ]
+    pre_regen_tok = (
+        await client.post("/api/v1/auth/register/validate-key", json={"registration_key": u1_key_3})
+    ).json()["registration_token"]
+
+    regen = await client.post("/api/v1/auth/registration-key/regenerate", headers=u1_headers)
+    assert regen.status_code == 200
+    u1_key_4 = regen.json()["registration_key"]
+    assert u1_key_4 != u1_key_3
+    assert regen.json()["used_count"] == 2
+
+    # Old key & pre-regen token must fail
+    assert (
+        await client.post("/api/v1/auth/register/validate-key", json={"registration_key": u1_key_3})
+    ).status_code == 400
+    assert (
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "registration_token": pre_regen_tok,
+                "email": "user5@example.com",
+                "password": "secretpassword123",
+                "display_name": "User5",
+            },
+        )
+    ).status_code == 400
+
+    # New regenerated key works for Step 1 + Step 2
+    u5 = await _register_user(client, "user5@example.com", "User5", registration_key=u1_key_4)
+    assert u5["user"]["email"] == "user5@example.com"

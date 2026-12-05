@@ -54,6 +54,7 @@ services:
       SECRET_KEY: ${SECRET_KEY:-super_secret_jwt_key_change_me_in_production_min_32_chars}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
       REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-30}
+      INITIAL_REGISTRATION_KEY: ${INITIAL_REGISTRATION_KEY:-admin}
       COOKIE_SECURE: "false"
       CORS_ORIGINS: http://localhost:${APP_PORT:-8080},http://localhost:5173
     ports:

@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
+    initial_registration_key: str = "admin"
+    registration_token_expire_minutes: int = 15
     cookie_secure: bool = False
 
     cors_origins: str = "http://localhost:8080,http://localhost:5173"

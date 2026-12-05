@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import Equipment, Ingredient, Label
+from app.services.registration_keys import ensure_initial_and_user_keys
 
 
 def normalize_name(name: str) -> str:
@@ -113,4 +114,5 @@ async def seed_defaults(db: AsyncSession) -> None:
                 )
             )
 
+    await ensure_initial_and_user_keys(db)
     await db.commit()

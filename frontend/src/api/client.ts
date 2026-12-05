@@ -9,9 +9,11 @@ import type {
   RecipeDetail,
   RecipePayload,
   RecipeSummary,
+  RegistrationKeyInfo,
   TokenResponse,
   UploadedImage,
   User,
+  ValidateRegistrationKeyResponse,
 } from "../types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
@@ -143,12 +145,25 @@ export interface RecipeListParams {
 
 export const api = {
   // Auth
+  validateRegistrationKey: (registration_key: string) =>
+    request<ValidateRegistrationKeyResponse>(
+      "/auth/register/validate-key",
+      { method: "POST", body: JSON.stringify({ registration_key }) },
+      false
+    ),
+
   register: (body: {
+    registration_token: string;
     email: string;
     password: string;
     display_name: string;
     household_name?: string;
   }) => request<TokenResponse>("/auth/register", { method: "POST", body: JSON.stringify(body) }, false),
+
+  getRegistrationKey: () => request<RegistrationKeyInfo>("/auth/registration-key"),
+
+  regenerateRegistrationKey: () =>
+    request<RegistrationKeyInfo>("/auth/registration-key/regenerate", { method: "POST" }),
 
   login: (body: { email: string; password: string }) =>
     request<TokenResponse>("/auth/login", { method: "POST", body: JSON.stringify(body) }, false),

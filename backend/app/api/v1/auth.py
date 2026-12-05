@@ -1,13 +1,15 @@
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AuthContext, get_auth_context, get_current_user
 from app.core.config import settings
 from app.core.security import (
     create_access_token,
+    create_registration_token,
+    decode_registration_token,
     generate_refresh_token,
     hash_password,
     hash_token,
@@ -15,15 +17,24 @@ from app.core.security import (
 )
 from app.db.session import get_db
 from app.models.household import Household, HouseholdMember
-from app.models.user import User, UserSession
+from app.models.user import RegistrationKey, User, UserSession
 from app.schemas.auth import (
     LoginRequest,
     PasswordChangeRequest,
     RefreshRequest,
     RegisterRequest,
+    RegistrationKeyResponse,
     TokenResponse,
     UserProfileUpdateRequest,
     UserResponse,
+    ValidateRegistrationKeyRequest,
+    ValidateRegistrationKeyResponse,
+)
+from app.services.registration_keys import (
+    count_used_keys_for_user,
+    create_unique_registration_key,
+    get_or_create_active_key,
+    rotate_user_registration_key,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -82,6 +93,37 @@ async def _issue_session_tokens(
     )
 
 
+@router.post("/register/validate-key", response_model=ValidateRegistrationKeyResponse)
+async def validate_registration_key(
+    body: ValidateRegistrationKeyRequest,
+    db: AsyncSession = Depends(get_db),
+) -> ValidateRegistrationKeyResponse:
+    raw_key = body.registration_key.strip()
+    if not raw_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ungültiger oder bereits verwendeter Einmal-Key",
+        )
+
+    reg_key = (
+        await db.execute(
+            select(RegistrationKey).where(
+                func.lower(RegistrationKey.key_code) == raw_key.lower(),
+                RegistrationKey.used_at.is_(None),
+                RegistrationKey.revoked_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if not reg_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ungültiger oder bereits verwendeter Einmal-Key",
+        )
+
+    token, expires_at = create_registration_token(reg_key.id)
+    return ValidateRegistrationKeyResponse(registration_token=token, expires_at=expires_at)
+
+
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 async def register(
     body: RegisterRequest,
@@ -89,6 +131,20 @@ async def register(
     response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
+    payload = decode_registration_token(body.registration_token)
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registrierungs-Token ungültig oder abgelaufen. Bitte Einmal-Key erneut eingeben.",
+        )
+
+    reg_key = await db.get(RegistrationKey, payload["kid"])
+    if not reg_key or reg_key.used_at is not None or reg_key.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Dieser Einmal-Key wurde bereits verwendet oder ist nicht mehr gültig.",
+        )
+
     email_norm = body.email.strip().lower()
     existing = (await db.execute(select(User).where(User.email == email_norm))).scalar_one_or_none()
     if existing:
@@ -105,12 +161,37 @@ async def register(
     db.add(user)
     await db.flush()
 
+    now = datetime.now(timezone.utc)
+    consumed = await db.execute(
+        update(RegistrationKey)
+        .where(
+            RegistrationKey.id == reg_key.id,
+            RegistrationKey.used_at.is_(None),
+            RegistrationKey.revoked_at.is_(None),
+        )
+        .values(used_at=now, used_by_user_id=user.id)
+    )
+    if consumed.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Dieser Einmal-Key wurde bereits verwendet oder ist nicht mehr gültig.",
+        )
+
     household_name = (body.household_name or f"{user.display_name}s Kochbuch").strip()
     household = Household(name=household_name, created_by=user.id)
     db.add(household)
     await db.flush()
 
     db.add(HouseholdMember(household_id=household.id, user_id=user.id, role="owner"))
+
+    # Give the newly registered user their own personal one-time key
+    await create_unique_registration_key(db, owner_user_id=user.id)
+
+    # Rotate a fresh replacement key for the inviting user (if not the initial system key)
+    if reg_key.owner_user_id is not None:
+        await create_unique_registration_key(db, owner_user_id=reg_key.owner_user_id)
+
     await db.commit()
     await db.refresh(user)
 
@@ -282,3 +363,36 @@ async def change_password(
         )
 
     await db.commit()
+
+
+@router.get("/registration-key", response_model=RegistrationKeyResponse)
+async def get_registration_key(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RegistrationKeyResponse:
+    reg_key, created = await get_or_create_active_key(db, user.id)
+    if created:
+        await db.commit()
+        await db.refresh(reg_key)
+    used_count = await count_used_keys_for_user(db, user.id)
+    return RegistrationKeyResponse(
+        registration_key=reg_key.key_code,
+        created_at=reg_key.created_at,
+        used_count=used_count,
+    )
+
+
+@router.post("/registration-key/regenerate", response_model=RegistrationKeyResponse)
+async def regenerate_registration_key(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> RegistrationKeyResponse:
+    reg_key = await rotate_user_registration_key(db, user.id)
+    await db.commit()
+    await db.refresh(reg_key)
+    used_count = await count_used_keys_for_user(db, user.id)
+    return RegistrationKeyResponse(
+        registration_key=reg_key.key_code,
+        created_at=reg_key.created_at,
+        used_count=used_count,
+    )

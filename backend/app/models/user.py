@@ -22,6 +22,10 @@ class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     memberships: Mapped[list["HouseholdMember"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
+    registration_keys: Mapped[list["RegistrationKey"]] = relationship(
+        foreign_keys="RegistrationKey.owner_user_id",
+        cascade="all, delete-orphan",
+    )
 
 
 class UserSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -36,3 +40,17 @@ class UserSession(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped["User"] = relationship(back_populates="sessions")
+
+
+class RegistrationKey(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "registration_keys"
+
+    key_code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True
+    )
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    used_by_user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

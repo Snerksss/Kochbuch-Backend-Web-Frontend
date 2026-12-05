@@ -13,6 +13,17 @@ export interface TokenResponse {
   user: User;
 }
 
+export interface ValidateRegistrationKeyResponse {
+  registration_token: string;
+  expires_at: string;
+}
+
+export interface RegistrationKeyInfo {
+  registration_key: string;
+  created_at: string;
+  used_count: number;
+}
+
 export interface Household {
   id: string;
   name: string;

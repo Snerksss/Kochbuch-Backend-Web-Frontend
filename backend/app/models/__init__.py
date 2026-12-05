@@ -11,11 +11,12 @@ from app.models.recipe import (
     RecipeStepImage,
     RecipeStepIngredient,
 )
-from app.models.user import User, UserSession
+from app.models.user import RegistrationKey, User, UserSession
 
 __all__ = [
     "User",
     "UserSession",
+    "RegistrationKey",
     "Household",
     "HouseholdMember",
     "HouseholdInvite",

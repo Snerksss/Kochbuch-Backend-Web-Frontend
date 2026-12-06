@@ -8,6 +8,8 @@ import { HouseholdPage } from "./pages/HouseholdPage";
 import { ProfilePage } from "./pages/ProfilePage";
 import { RecipeDetailPage } from "./pages/RecipeDetailPage";
 import { RecipesPage } from "./pages/RecipesPage";
+import { SharedRecipePage } from "./pages/SharedRecipePage";
+import { ShoppingListPage } from "./pages/ShoppingListPage";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -18,7 +20,7 @@ const queryClient = new QueryClient({
   },
 });
 
-function AppRoutes() {
+function ProtectedRoutes() {
   const { user, loading } = useAuth();
 
   if (loading) {
@@ -37,9 +39,19 @@ function AppRoutes() {
     <Routes>
       <Route path="/" element={<RecipesPage />} />
       <Route path="/recipes/:recipeId" element={<RecipeDetailPage />} />
+      <Route path="/shopping-list" element={<ShoppingListPage />} />
       <Route path="/household" element={<HouseholdPage />} />
       <Route path="/profile" element={<ProfilePage />} />
       <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
+  );
+}
+
+function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/share/:token" element={<SharedRecipePage />} />
+      <Route path="/*" element={<ProtectedRoutes />} />
     </Routes>
   );
 }

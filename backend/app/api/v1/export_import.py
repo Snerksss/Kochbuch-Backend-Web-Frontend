@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,7 +17,8 @@ from app.api.deps import get_current_household, get_current_user
 from app.api.v1.recipes import _compute_total_time, _recipe_load_options
 from app.core.images import process_image_variants
 from app.core.s3 import StorageBackend, get_storage
-from app.db.seed import normalize_name
+from app.db.ingredients_seed import INGREDIENT_CATEGORIES, VALID_INGREDIENT_CATEGORIES
+from app.db.seed import DEFAULT_EQUIPMENT, DEFAULT_LABELS, normalize_name
 from app.db.session import get_db
 from app.models.catalog import Equipment, Ingredient, Label
 from app.models.household import Household
@@ -63,10 +64,12 @@ class ExportIngredientItem(BaseModel):
 class ExportRecipeIngredient(BaseModel):
     ref: str = Field(min_length=1, max_length=64)
     ingredient_name: str = Field(min_length=1, max_length=120)
+    category: str = Field(default="other", max_length=40)
     is_pantry_staple: bool = False
     amount: float = Field(gt=0)
     unit: str = Field(min_length=1, max_length=40)
     note: str | None = Field(default=None, max_length=200)
+    group_name: str | None = Field(default=None, max_length=120)
     sort_order: int = 0
 
 
@@ -79,6 +82,7 @@ class ExportStepIngredient(BaseModel):
 
 class ExportStep(BaseModel):
     step_number: int = Field(ge=1)
+    group_name: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=160)
     instruction: str = ""
     duration_minutes: int | None = Field(default=None, ge=0)
@@ -218,10 +222,12 @@ async def export_cookbook_zip(
                 ExportRecipeIngredient(
                     ref=ri.id,
                     ingredient_name=ri.ingredient.name,
+                    category=ri.ingredient.category,
                     is_pantry_staple=ri.ingredient.is_pantry_staple,
                     amount=ri.amount,
                     unit=ri.unit,
                     note=ri.note,
+                    group_name=ri.group_name,
                     sort_order=ri.sort_order,
                 )
             )
@@ -236,6 +242,7 @@ async def export_cookbook_zip(
             step_list.append(
                 ExportStep(
                     step_number=st.step_number,
+                    group_name=st.group_name,
                     title=st.title,
                     instruction=st.instruction,
                     duration_minutes=st.duration_minutes,
@@ -415,10 +422,19 @@ def _validate_and_extract_zip(raw_zip: bytes) -> tuple[CookbookManifest, dict[st
     try:
         parsed = json.loads(manifest_bytes.decode("utf-8"))
         manifest = CookbookManifest.model_validate(parsed)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
+    except ValidationError as exc:
+        err_parts = [
+            f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}"
+            for e in exc.errors()[:5]
+        ]
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="manifest.json hat ein ungültiges Format",
+            detail=f"manifest.json hat ein ungültiges Format ({'; '.join(err_parts)})",
+        ) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="manifest.json hat ein ungültiges Format (kein gültiges UTF-8 JSON)",
         ) from exc
 
     return manifest, image_files
@@ -594,10 +610,14 @@ async def import_cookbook_zip(
             norm = normalize_name(ri_in.ingredient_name)
             ing = ing_by_norm.get(norm)
             if not ing:
+                cat = ri_in.category.strip() if ri_in.category else "other"
+                if cat not in VALID_INGREDIENT_CATEGORIES:
+                    cat = "other"
                 ing = Ingredient(
                     household_id=household.id,
                     name=ri_in.ingredient_name.strip(),
                     normalized_name=norm,
+                    category=cat,
                     is_pantry_staple=ri_in.is_pantry_staple,
                 )
                 db.add(ing)
@@ -609,6 +629,7 @@ async def import_cookbook_zip(
                 amount=ri_in.amount,
                 unit=ri_in.unit.strip(),
                 note=ri_in.note.strip() if ri_in.note else None,
+                group_name=ri_in.group_name.strip() if ri_in.group_name and ri_in.group_name.strip() else None,
                 sort_order=ri_in.sort_order if ri_in.sort_order else idx,
             )
             new_ings.append(ri)
@@ -620,6 +641,7 @@ async def import_cookbook_zip(
         for st_in in r_in.steps:
             st = RecipeStep(
                 step_number=st_in.step_number,
+                group_name=st_in.group_name.strip() if st_in.group_name and st_in.group_name.strip() else None,
                 title=st_in.title.strip() if st_in.title else None,
                 instruction=st_in.instruction,
                 duration_minutes=st_in.duration_minutes,
@@ -657,3 +679,154 @@ async def import_cookbook_zip(
         created_labels=created_lbls,
         created_equipment=created_eqs,
     )
+
+
+# ---------------- AGENT BULK-IMPORT GUIDE (.md) ---------------- #
+
+
+@router.get("/agent-guide.md")
+async def get_agent_bulk_import_guide(
+    include_catalog: bool = Query(default=True),
+    download: bool = Query(default=False),
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Return a ready-to-use Markdown specification for AI agents building bulk-import ZIPs."""
+    cat_lines = "\n".join(
+        f"- `{key}` — {label}" for key, label, _ in INGREDIENT_CATEGORIES
+    )
+    default_label_lines = ", ".join(f"`{name}` (`{color}`)" for name, color in DEFAULT_LABELS)
+    default_eq_lines = ", ".join(f"`{name}`" for name in DEFAULT_EQUIPMENT)
+
+    sections: list[str] = [
+        "# Küchenbuch – Agent-Anleitung für Bulk-Import-ZIPs",
+        "",
+        "Dieses Dokument beschreibt exakt, wie du als KI-Agent aus einer Liste von Rezept-URLs ein **valides Bulk-Import-ZIP** für das Küchenbuch (`POST /api/v1/cookbook/import/zip`) erstellst.",
+        "",
+        "## 1. ZIP-Struktur & Sicherheitsregeln",
+        "- Root-Datei **`manifest.json`** (UTF-8 JSON, max. 5 MB)",
+        "- Optionales Verzeichnis **`images/`** mit Bildern direkt darin: `images/<dateiname>.<ext>`",
+        "  - Erlaubte Endungen: `.webp`, `.png`, `.jpg`, `.jpeg`",
+        "  - Erlaubte Zeichen im Dateinamen: `[A-Za-z0-9._-]+` (keine Leerzeichen, keine Umlaute, keine Unterordner in `images/`!)",
+        "- Keine sonstigen Dateien (kein `.DS_Store`, keine `.txt`, keine `.md` im ZIP!), keine Backslashes, keine Symlinks",
+        "- Gesamt-Limits: max. 50 MB ZIP-Upload, max. 500 Einträge, max. 10 MB pro Bild, max. 100 MB entpackt",
+        "",
+        "## 2. `manifest.json` Schema (`format_version: 1`)",
+        "```json",
+        "{",
+        '  "format_version": 1,',
+        '  "exported_at": "2026-12-06T19:00:00Z",',
+        f'  "household_name": "{household.name}",',
+        '  "recipes": [',
+        "    {",
+        '      "title": "Rezepttitel (1..200 Zeichen)",',
+        '      "description": "Kurze Beschreibung oder null",',
+        '      "status": "draft",',
+        '      "cover_image_file": "images/rezept-cover.jpg",',
+        '      "yield_type": "servings",',
+        '      "yield_value": 4.0,',
+        '      "yield_unit": "Personen",',
+        '      "difficulty": "medium",',
+        '      "time_mode": "auto",',
+        '      "prep_time_minutes": 15,',
+        '      "cook_time_minutes": 30,',
+        '      "total_time_minutes": 45,',
+        '      "labels": [{ "name": "Dinner", "color": "#6366f1" }],',
+        '      "equipment": ["Pfanne", "Topf"],',
+        '      "ingredients": [',
+        "        {",
+        '          "ref": "ing_1",',
+        '          "ingredient_name": "Zwiebeln",',
+        '          "category": "produce",',
+        '          "is_pantry_staple": false,',
+        '          "amount": 2,',
+        '          "unit": "Stück",',
+        '          "note": "fein gewürfelt",',
+        '          "group_name": "Für die Sauce",',
+        '          "sort_order": 0',
+        "        }",
+        "      ],",
+        '      "steps": [',
+        "        {",
+        '          "step_number": 1,',
+        '          "group_name": "Sauce zubereiten",',
+        '          "title": "Zwiebeln anschwitzen",',
+        '          "instruction": "{{ZUTAT1}} im heißen Öl glasig dünsten.",',
+        '          "duration_minutes": 5,',
+        '          "duration_type": "active",',
+        '          "step_ingredients": [',
+        "            {",
+        '              "recipe_ingredient_ref": "ing_1",',
+        '              "allocation_mode": "percent",',
+        '              "allocation_value": 100,',
+        '              "placeholder_key": "ZUTAT1"',
+        "            }",
+        "          ],",
+        '          "image_files": []',
+        "        }",
+        "      ]",
+        "    }",
+        "  ]",
+        "}",
+        "```",
+        "",
+        "## 3. Wichtige Regeln & Constraints",
+        "- `status`: Für URL-Imports **`\"draft\"`** verwenden (oder `\"published\"`, wenn explizit gewünscht).",
+        "- `yield_type`: `\"servings\"` (z. B. `yield_unit: \"Personen\"`) oder `\"count\"` (z. B. `yield_unit: \"Stück\"` / `\"Waffeln\"`). `yield_value > 0`.",
+        "- `difficulty`: `\"easy\"` | `\"medium\"` | `\"hard\"`.",
+        "- `time_mode`: `\"auto\"` (summiert `duration_minutes` der Schritte) oder `\"manual\"`.",
+        "- `ingredients[*].amount` MUSS strikt `> 0` sein! Angaben wie \"nach Geschmack\" / \"etwas\" als `amount: 1, unit: \"Prise\", note: \"nach Geschmack\"` abbilden.",
+        "- `step_ingredients`: `recipe_ingredient_ref` muss exakt auf `ingredients[*].ref` im selben Rezept zeigen, und `{{placeholder_key}}` exakt im `instruction`-Text stehen (`allocation_mode`: `\"percent\"` (0..100) oder `\"amount\"` in Einheit der Zutat).",
+        "- `group_name`: Optional bei Zutaten UND Schritten (z. B. `\"Teig\"`, `\"Füllung\"`, `\"Sauce\"`).",
+        "",
+        "## 4. Kanonische Zutaten-Kategorien (`category`)",
+        cat_lines,
+        "",
+        "## 5. URL-Extraktions-Playbook",
+        "1. Zuerst im HTML nach `<script type=\"application/ld+json\">` mit `@type: \"Recipe\"` (Schema.org) suchen.",
+        "2. Fallback: sichtbaren Rezepttext/HTML strukturieren.",
+        "3. Auf Deutsch normalisieren (Brüche `½` -> `0.5`, Bereiche `2-3 EL` -> `2.5` + Hinweis in `note`, Einheiten: `g`, `kg`, `ml`, `l`, `Stück`, `EL`, `TL`, `Prise`, `Packung`, `Bund`, `Tasse`).",
+        "4. Cover- und Schrittbilder herunterladen, auf `[A-Za-z0-9._-]+.(jpg|jpeg|png|webp)` umbenennen und in `images/` ablegen. Falls ein Bild-Download scheitert (403/Hotlink), Feld auf `null`/`[]` lassen statt kaputte Datei zu packen.",
+        "",
+        "## 6. Standard-Vokabular (global vorhanden)",
+        f"- **Standard-Labels:** {default_label_lines}",
+        f"- **Standard-Geräte:** {default_eq_lines}",
+    ]
+
+    if include_catalog:
+        hh_labels = (
+            await db.execute(
+                select(Label).where(Label.household_id == household.id).order_by(Label.name.asc())
+            )
+        ).scalars().all()
+        hh_eqs = (
+            await db.execute(
+                select(Equipment)
+                .where(Equipment.household_id == household.id)
+                .order_by(Equipment.name.asc())
+            )
+        ).scalars().all()
+        hh_ings = (
+            await db.execute(
+                select(Ingredient)
+                .where(Ingredient.household_id == household.id)
+                .order_by(Ingredient.name.asc())
+            )
+        ).scalars().all()
+
+        sections.extend(
+            [
+                "",
+                f"## 7. Aktueller Katalog des Kochbuchs „{household.name}“",
+                f"- **Eigene Labels:** {', '.join(f'`{l.name}` (`{l.color}`)' for l in hh_labels) or 'Keine'}",
+                f"- **Eigene Geräte:** {', '.join(f'`{e.name}`' for e in hh_eqs) or 'Keine'}",
+                f"- **Haushalts-Zutaten:** {', '.join(f'`{i.name}` (`{i.category}`)' for i in hh_ings) or 'Keine (560+ globale Standardzutaten sind aktiv)'}",
+            ]
+        )
+
+    md_content = "\n".join(sections) + "\n"
+    headers: dict[str, str] = {}
+    if download:
+        fname = f"agent-import-guide-{_safe_filename(household.name)}.md"
+        headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+    return Response(content=md_content, media_type="text/markdown; charset=utf-8", headers=headers)

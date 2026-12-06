@@ -92,6 +92,7 @@ async def get_current_household(
             .join(HouseholdMember, HouseholdMember.household_id == Household.id)
             .where(
                 Household.id == x_household_id,
+                Household.deleted_at.is_(None),
                 HouseholdMember.user_id == user.id,
             )
         )
@@ -103,11 +104,14 @@ async def get_current_household(
             )
         return household
 
-    # Fallback: first household the user belongs to
+    # Fallback: first active household the user belongs to
     stmt = (
         select(Household)
         .join(HouseholdMember, HouseholdMember.household_id == Household.id)
-        .where(HouseholdMember.user_id == user.id)
+        .where(
+            Household.deleted_at.is_(None),
+            HouseholdMember.user_id == user.id,
+        )
         .order_by(HouseholdMember.created_at.asc())
         .limit(1)
     )

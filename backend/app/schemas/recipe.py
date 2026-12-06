@@ -12,6 +12,7 @@ class RecipeIngredientInput(BaseModel):
     amount: float = Field(gt=0)
     unit: str = Field(min_length=1, max_length=40)
     note: str | None = Field(default=None, max_length=200)
+    group_name: str | None = Field(default=None, max_length=120)
     sort_order: int = 0
 
 
@@ -25,6 +26,7 @@ class RecipeStepIngredientInput(BaseModel):
 
 class RecipeStepInput(BaseModel):
     step_number: int = Field(ge=1)
+    group_name: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=160)
     instruction: str = ""
     duration_minutes: int | None = Field(default=None, ge=0)
@@ -83,10 +85,12 @@ class RecipeIngredientResponse(BaseModel):
     id: str
     ingredient_id: str
     ingredient_name: str
+    category: str = "other"
     is_pantry_staple: bool
     amount: float
     unit: str
     note: str | None
+    group_name: str | None = None
     sort_order: int
 
 
@@ -106,6 +110,7 @@ class RecipeStepIngredientResponse(BaseModel):
 class RecipeStepResponse(BaseModel):
     id: str
     step_number: int
+    group_name: str | None = None
     title: str | None
     instruction: str
     duration_minutes: int | None
@@ -134,6 +139,8 @@ class RecipeSummaryResponse(BaseModel):
     equipment: list[EquipmentResponse]
     ingredient_count: int
     step_count: int
+    last_cooked_at: datetime | None = None
+    cook_count: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -154,3 +161,28 @@ class RatingResponse(BaseModel):
     my_rating: int
     average_rating: float
     rating_count: int
+
+
+class RecipeNoteCreate(BaseModel):
+    content: str = Field(default="", max_length=2000)
+    note_type: Literal["note", "cooked"] = "note"
+    cooked_at: datetime | None = None
+
+
+class RecipeNoteUpdate(BaseModel):
+    content: str | None = Field(default=None, max_length=2000)
+    note_type: Literal["note", "cooked"] | None = None
+    cooked_at: datetime | None = None
+
+
+class RecipeNoteResponse(BaseModel):
+    id: str
+    recipe_id: str
+    author_id: str | None
+    author_name: str | None
+    author_avatar_image_id: str | None
+    note_type: Literal["note", "cooked"]
+    content: str
+    cooked_at: datetime | None
+    created_at: datetime
+    updated_at: datetime

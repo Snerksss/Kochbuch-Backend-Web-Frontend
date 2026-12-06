@@ -47,6 +47,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (valid) {
       setStoredHouseholdId(valid.id);
       setActiveHouseholdId(valid.id);
+    } else {
+      setStoredHouseholdId(null);
+      setActiveHouseholdId(null);
     }
   }, []);
 

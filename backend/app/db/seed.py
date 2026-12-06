@@ -3,6 +3,7 @@ import re
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.ingredients_seed import DEFAULT_INGREDIENTS
 from app.models.catalog import Equipment, Ingredient, Label
 from app.services.registration_keys import ensure_initial_and_user_keys
 
@@ -46,30 +47,6 @@ DEFAULT_EQUIPMENT: list[str] = [
     "Kastenform",
 ]
 
-DEFAULT_INGREDIENTS: list[tuple[str, bool]] = [
-    ("Mehl", False),
-    ("Zucker", False),
-    ("Eier", False),
-    ("Milch", False),
-    ("Butter", False),
-    ("Salz", True),
-    ("Pfeffer", True),
-    ("Wasser", True),
-    ("Olivenöl", True),
-    ("Sonnenblumenöl", True),
-    ("Backpulver", False),
-    ("Vanillezucker", False),
-    ("Hefe", False),
-    ("Sahne", False),
-    ("Zwiebeln", False),
-    ("Knoblauch", False),
-    ("Tomaten", False),
-    ("Käse", False),
-    ("Nudeln", False),
-    ("Reis", False),
-]
-
-
 async def seed_defaults(db: AsyncSession) -> None:
     existing_labels = set(
         (
@@ -95,24 +72,30 @@ async def seed_defaults(db: AsyncSession) -> None:
         if norm not in existing_equipment:
             db.add(Equipment(household_id=None, name=name, normalized_name=norm, is_default=True))
 
-    existing_ingredients = set(
-        (
+    existing_ingredients = {
+        ing.normalized_name: ing
+        for ing in (
             await db.execute(
-                select(Ingredient.normalized_name).where(Ingredient.household_id.is_(None))
+                select(Ingredient).where(Ingredient.household_id.is_(None))
             )
         ).scalars().all()
-    )
-    for name, is_staple in DEFAULT_INGREDIENTS:
+    }
+    for name, is_staple, category in DEFAULT_INGREDIENTS:
         norm = normalize_name(name)
-        if norm not in existing_ingredients:
-            db.add(
-                Ingredient(
-                    household_id=None,
-                    name=name,
-                    normalized_name=norm,
-                    is_pantry_staple=is_staple,
-                )
+        existing_ing = existing_ingredients.get(norm)
+        if existing_ing is not None:
+            if existing_ing.category == "other" and category != "other":
+                existing_ing.category = category
+        else:
+            new_ing = Ingredient(
+                household_id=None,
+                name=name,
+                normalized_name=norm,
+                is_pantry_staple=is_staple,
+                category=category,
             )
+            db.add(new_ing)
+            existing_ingredients[norm] = new_ing
 
     await ensure_initial_and_user_keys(db)
     await db.commit()

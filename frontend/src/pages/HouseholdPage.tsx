@@ -1,14 +1,29 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Download, FileText, FolderArchive, Loader2, Plus, ShieldAlert, Trash2, Upload, UserPlus, Users } from "lucide-react";
+import {
+  Bot,
+  Check,
+  Copy,
+  Download,
+  FileText,
+  FolderArchive,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+} from "lucide-react";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Layout } from "../components/Layout";
 import { useAuth } from "../context/AuthContext";
-import { getImageUrl } from "../utils/format";
+import type { TrashedHousehold } from "../types";
+import { formatDate, getImageUrl } from "../utils/format";
 
 export function HouseholdPage() {
-  const { user, activeHousehold, refreshHouseholds, selectHousehold, logout } = useAuth();
+  const { user, activeHousehold, refreshHouseholds, selectHousehold } = useAuth();
   const queryClient = useQueryClient();
 
   const [inviteCode, setInviteCode] = useState<string | null>(null);
@@ -18,10 +33,46 @@ export function HouseholdPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [memberToRemove, setMemberToRemove] = useState<{ id: string; name: string } | null>(null);
-  const [logoutAllConfirmOpen, setLogoutAllConfirmOpen] = useState(false);
-  const [loggingOutAll, setLoggingOutAll] = useState(false);
-  const [exportingType, setExportingType] = useState<"pdf" | "zip" | null>(null);
+  const [exportingType, setExportingType] = useState<"pdf" | "zip" | "agent" | null>(null);
   const [importingZip, setImportingZip] = useState(false);
+  const [copiedAgentGuide, setCopiedAgentGuide] = useState(false);
+  const [trashConfirmOpen, setTrashConfirmOpen] = useState(false);
+  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<TrashedHousehold | null>(null);
+
+  const handleDownloadAgentGuide = async () => {
+    setExportingType("agent");
+    setError(null);
+    setFeedback(null);
+    try {
+      const { text, filename } = await api.fetchAgentGuide(true);
+      const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setFeedback("Agent-Anleitung (.md) heruntergeladen!");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Download fehlgeschlagen");
+    } finally {
+      setExportingType(null);
+    }
+  };
+
+  const handleCopyAgentGuide = async () => {
+    setError(null);
+    try {
+      const { text } = await api.fetchAgentGuide(true);
+      await navigator.clipboard.writeText(text);
+      setCopiedAgentGuide(true);
+      window.setTimeout(() => setCopiedAgentGuide(false), 2000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Kopieren fehlgeschlagen");
+    }
+  };
 
   const handleExport = async (type: "pdf" | "zip") => {
     setExportingType(type);
@@ -70,6 +121,52 @@ export function HouseholdPage() {
     queryKey: ["household-members", activeHousehold?.id],
     queryFn: () => api.listMembers(activeHousehold!.id),
     enabled: Boolean(activeHousehold?.id),
+  });
+
+  const { data: trashedHouseholds = [] } = useQuery({
+    queryKey: ["households-trash"],
+    queryFn: api.listTrashedHouseholds,
+  });
+
+  const trashHouseholdMutation = useMutation({
+    mutationFn: (householdId: string) => api.deleteHousehold(householdId),
+    onSuccess: async (trashed) => {
+      setTrashConfirmOpen(false);
+      await refreshHouseholds();
+      queryClient.invalidateQueries({ queryKey: ["households-trash"] });
+      queryClient.invalidateQueries({ queryKey: ["recipes"] });
+      setFeedback(
+        `Kochbuch „${trashed.name}“ in den Papierkorb verschoben (30 Tage wiederherstellbar).`
+      );
+      setError(null);
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : "Löschen fehlgeschlagen"),
+  });
+
+  const restoreHouseholdMutation = useMutation({
+    mutationFn: (householdId: string) => api.restoreHousehold(householdId),
+    onSuccess: async (restored) => {
+      await refreshHouseholds();
+      selectHousehold(restored.id);
+      queryClient.invalidateQueries({ queryKey: ["households-trash"] });
+      setFeedback(`Kochbuch „${restored.name}“ wiederhergestellt!`);
+      setError(null);
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Wiederherstellung fehlgeschlagen"),
+  });
+
+  const permanentDeleteMutation = useMutation({
+    mutationFn: (householdId: string) => api.permanentlyDeleteHousehold(householdId),
+    onSuccess: () => {
+      const deletedName = permanentDeleteTarget?.name ?? "";
+      setPermanentDeleteTarget(null);
+      queryClient.invalidateQueries({ queryKey: ["households-trash"] });
+      setFeedback(`Kochbuch „${deletedName}“ endgültig gelöscht.`);
+      setError(null);
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Endgültiges Löschen fehlgeschlagen"),
   });
 
   const inviteMutation = useMutation({
@@ -152,15 +249,27 @@ export function HouseholdPage() {
                 <h2 className="text-xl font-bold text-stone-900">{activeHousehold.name}</h2>
               </div>
 
-              <button
-                type="button"
-                onClick={() => inviteMutation.mutate()}
-                disabled={inviteMutation.isPending}
-                className="inline-flex items-center gap-2 rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-700 transition cursor-pointer"
-              >
-                <UserPlus className="h-4 w-4" />
-                Einladungscode erstellen
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => inviteMutation.mutate()}
+                  disabled={inviteMutation.isPending}
+                  className="inline-flex items-center gap-2 rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-700 transition cursor-pointer"
+                >
+                  <UserPlus className="h-4 w-4" />
+                  Einladungscode erstellen
+                </button>
+                {activeHousehold.role === "owner" && (
+                  <button
+                    type="button"
+                    onClick={() => setTrashConfirmOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Kochbuch löschen
+                  </button>
+                )}
+              </div>
             </div>
 
             {inviteCode && (
@@ -342,29 +451,95 @@ export function HouseholdPage() {
                   onChange={handleImportZip}
                 />
               </label>
+
+              <button
+                type="button"
+                disabled={exportingType !== null}
+                onClick={handleDownloadAgentGuide}
+                className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
+              >
+                {exportingType === "agent" ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Bot className="h-4 w-4 text-orange-600" />
+                )}
+                Agent-Anleitung (.md)
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCopyAgentGuide}
+                className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-semibold text-stone-700 hover:bg-stone-100 transition cursor-pointer"
+              >
+                {copiedAgentGuide ? (
+                  <Check className="h-4 w-4 text-emerald-600" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
+                {copiedAgentGuide ? "Prompt kopiert!" : "Agent-Prompt kopieren"}
+              </button>
             </div>
           </div>
         )}
 
-        {/* Security: Logout all devices */}
-        <div className="rounded-3xl bg-white p-6 shadow-xs border border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <ShieldAlert className="h-5 w-5 text-stone-500 mt-0.5 shrink-0" />
+        {/* Trash (30-day recovery) */}
+        {trashedHouseholds.length > 0 && (
+          <div className="rounded-3xl bg-white p-6 shadow-xs border border-stone-200 space-y-4">
             <div>
-              <h3 className="text-sm font-bold text-stone-900">Sicherheit & Aktive Sitzungen</h3>
-              <p className="text-xs text-stone-500">
-                Melde alle eingeloggten Geräte ab und invalidiere alle aktiven Auth-Tokens sofort.
+              <h3 className="text-base font-bold text-stone-900 flex items-center gap-2">
+                <Trash2 className="h-4 w-4 text-rose-600" />
+                Papierkorb ({trashedHouseholds.length})
+              </h3>
+              <p className="text-xs text-stone-500 mt-0.5">
+                Gelöschte Kochbücher bleiben 30 Tage im Papierkorb wiederherstellbar und werden
+                danach automatisch endgültig gelöscht.
               </p>
             </div>
+            <ul className="divide-y divide-stone-100 rounded-2xl border border-stone-200">
+              {trashedHouseholds.map((th) => (
+                <li
+                  key={th.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-stone-900">{th.name}</span>
+                      <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-bold text-amber-800">
+                        Noch {th.days_remaining} {th.days_remaining === 1 ? "Tag" : "Tage"}
+                      </span>
+                    </div>
+                    <p className="text-xs text-stone-500 mt-0.5">
+                      {th.recipe_count} Rezepte · {th.member_count} Mitglieder · Gelöscht am{" "}
+                      {formatDate(th.deleted_at)} (endgültig am {formatDate(th.purge_at)})
+                    </p>
+                  </div>
+                  {th.role === "owner" && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={restoreHouseholdMutation.isPending}
+                        onClick={() => restoreHouseholdMutation.mutate(th.id)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Wiederherstellen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPermanentDeleteTarget(th)}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Sofort löschen
+                      </button>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
           </div>
-          <button
-            type="button"
-            onClick={() => setLogoutAllConfirmOpen(true)}
-            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 cursor-pointer shrink-0"
-          >
-            Alle Geräte abmelden
-          </button>
-        </div>
+        )}
+
       </div>
 
       <ConfirmDialog
@@ -380,24 +555,29 @@ export function HouseholdPage() {
       />
 
       <ConfirmDialog
-        open={logoutAllConfirmOpen}
-        title="Alle Geräte abmelden?"
-        description="Alle aktiven Sitzungen und Auth-Tokens auf sämtlichen Geräten werden sofort widerrufen. Du wirst anschließend ebenfalls abgemeldet."
-        confirmLabel="Alle abmelden"
+        open={trashConfirmOpen}
+        title="Kochbuch in den Papierkorb verschieben?"
+        description={`Möchtest du „${activeHousehold?.name ?? ""}“ in den Papierkorb verschieben? Du kannst es 30 Tage lang wiederherstellen, danach wird es samt Rezepten und Bildern endgültig gelöscht.`}
+        confirmLabel="In den Papierkorb"
         cancelLabel="Abbrechen"
         variant="danger"
-        loading={loggingOutAll}
-        onConfirm={async () => {
-          setLoggingOutAll(true);
-          try {
-            await api.logoutAll();
-            await logout();
-          } finally {
-            setLoggingOutAll(false);
-            setLogoutAllConfirmOpen(false);
-          }
-        }}
-        onCancel={() => setLogoutAllConfirmOpen(false)}
+        loading={trashHouseholdMutation.isPending}
+        onConfirm={() => activeHousehold && trashHouseholdMutation.mutate(activeHousehold.id)}
+        onCancel={() => setTrashConfirmOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(permanentDeleteTarget)}
+        title="Kochbuch endgültig löschen?"
+        description={`„${permanentDeleteTarget?.name ?? ""}“ inkl. aller ${permanentDeleteTarget?.recipe_count ?? 0} Rezepte und Bilder wird sofort und unwiderruflich gelöscht.`}
+        confirmLabel="Endgültig löschen"
+        cancelLabel="Abbrechen"
+        variant="danger"
+        loading={permanentDeleteMutation.isPending}
+        onConfirm={() =>
+          permanentDeleteTarget && permanentDeleteMutation.mutate(permanentDeleteTarget.id)
+        }
+        onCancel={() => setPermanentDeleteTarget(null)}
       />
     </Layout>
   );

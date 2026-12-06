@@ -1484,6 +1484,37 @@ def _build_ingredients_card(
             Paragraph(f"{escape(ri.ingredient.name)}{note_html}", styles["ing_name"]),
         ]
 
+    def _build_ing_table(ings_subset: list[Any], amt_col_w: float, name_col_w: float) -> Table:
+        rows: list[list[Any]] = []
+        extra_cmds: list[Any] = []
+        has_groups = any(getattr(ri, "group_name", None) for ri in ings_subset)
+        last_group: str | None = "__unset__"
+        for ri in ings_subset:
+            gname = (getattr(ri, "group_name", None) or "").strip() or None
+            if has_groups and gname != last_group and gname is not None:
+                row_idx = len(rows)
+                rows.append([Paragraph(escape(gname.upper()), styles["card_sub_eyebrow"]), ""])
+                extra_cmds.append(("SPAN", (0, row_idx), (1, row_idx)))
+                extra_cmds.append(("TOPPADDING", (0, row_idx), (1, row_idx), 6 if row_idx > 0 else 2))
+                extra_cmds.append(("BOTTOMPADDING", (0, row_idx), (1, row_idx), 2))
+                last_group = gname
+            elif has_groups and gname is None and last_group not in ("__unset__", None):
+                last_group = None
+            rows.append(_ing_row(ri, amt_col_w, name_col_w))
+
+        tbl = Table(rows, colWidths=[amt_col_w, name_col_w])
+        base_cmds: list[Any] = [
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (0, -1), 8),
+            ("RIGHTPADDING", (1, 0), (1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
+            ("LINEBELOW", (0, 0), (-1, -2), 0.35, BORDER_WARM),
+        ]
+        tbl.setStyle(TableStyle(base_cmds + extra_cmds))
+        return tbl
+
     if has_side_panel:
         left_w = 11.4 * cm
         right_w = usable_width - left_w
@@ -1491,21 +1522,7 @@ def _build_ingredients_card(
         # Left inner table: Zutaten
         if sorted_ings:
             amt_w = 2.85 * cm
-            ing_rows = [_ing_row(ri, amt_w, left_w - 24 - amt_w) for ri in sorted_ings]
-            left_tbl = Table(ing_rows, colWidths=[amt_w, left_w - 24 - amt_w])
-            left_tbl.setStyle(
-                TableStyle(
-                    [
-                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                        ("RIGHTPADDING", (0, 0), (0, -1), 8),
-                        ("RIGHTPADDING", (1, 0), (1, -1), 0),
-                        ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
-                        ("LINEBELOW", (0, 0), (-1, -2), 0.35, BORDER_WARM),
-                    ]
-                )
-            )
+            left_tbl = _build_ing_table(sorted_ings, amt_w, left_w - 24 - amt_w)
         else:
             left_tbl = Paragraph("Keine Zutaten hinterlegt.", styles["muted_italic"])
 
@@ -1568,34 +1585,8 @@ def _build_ingredients_card(
         amt_w = 2.6 * cm
         name_w = col_w - 24 - amt_w
 
-        left_tbl = Table([_ing_row(ri, amt_w, name_w) for ri in left_ings], colWidths=[amt_w, name_w])
-        left_tbl.setStyle(
-            TableStyle(
-                [
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                    ("RIGHTPADDING", (0, 0), (0, -1), 7),
-                    ("RIGHTPADDING", (1, 0), (1, -1), 0),
-                    ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
-                    ("LINEBELOW", (0, 0), (-1, -2), 0.35, BORDER_WARM),
-                ]
-            )
-        )
-        right_tbl = Table([_ing_row(ri, amt_w, name_w) for ri in right_ings], colWidths=[amt_w, name_w])
-        right_tbl.setStyle(
-            TableStyle(
-                [
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                    ("RIGHTPADDING", (0, 0), (0, -1), 7),
-                    ("RIGHTPADDING", (1, 0), (1, -1), 0),
-                    ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
-                    ("LINEBELOW", (0, 0), (-1, -2), 0.35, BORDER_WARM),
-                ]
-            )
-        )
+        left_tbl = _build_ing_table(left_ings, amt_w, name_w)
+        right_tbl = _build_ing_table(right_ings, amt_w, name_w)
         card = Table(
             [
                 [Paragraph("Zutaten", styles["card_heading"]), ""],
@@ -1629,7 +1620,18 @@ def _build_ingredients_card(
     # Single-column ingredient card (< 6 items)
     amt_w = 3.2 * cm
     ing_rows: list[list[Any]] = [[Paragraph("Zutaten", styles["card_heading"]), ""]]
+    single_extra_cmds: list[Any] = []
+    has_groups_single = any(getattr(ri, "group_name", None) for ri in sorted_ings)
+    last_group_single: str | None = "__unset__"
     for ri in sorted_ings:
+        gname = (getattr(ri, "group_name", None) or "").strip() or None
+        if has_groups_single and gname != last_group_single and gname is not None:
+            r_idx = len(ing_rows)
+            ing_rows.append([Paragraph(escape(gname.upper()), styles["card_sub_eyebrow"]), ""])
+            single_extra_cmds.append(("SPAN", (0, r_idx), (1, r_idx)))
+            last_group_single = gname
+        elif has_groups_single and gname is None and last_group_single not in ("__unset__", None):
+            last_group_single = None
         ing_rows.append(_ing_row(ri, amt_w, usable_width - 24 - amt_w))
 
     card = Table(ing_rows, colWidths=[amt_w, usable_width - amt_w], repeatRows=1)
@@ -1653,6 +1655,7 @@ def _build_ingredients_card(
                 ("TOPPADDING", (0, 1), (-1, -1), 4),
                 ("BOTTOMPADDING", (0, 1), (-1, -1), 4),
             ]
+            + single_extra_cmds
         )
     )
     return [card]
@@ -1903,8 +1906,17 @@ def _build_recipe_story(
 
         badge_col_w = 1.0 * cm
         content_col_w = usable_width - badge_col_w  # 16.4 cm
+        last_step_group: str | None = "__unset__"
 
         for s_idx, st in enumerate(sorted_steps):
+            st_group = (getattr(st, "group_name", None) or "").strip() or None
+            if st_group and st_group != last_step_group:
+                story.append(Paragraph(escape(st_group.upper()), styles["step_group_heading"]))
+                story.append(Spacer(1, 0.14 * cm))
+                last_step_group = st_group
+            elif st_group is None and last_step_group not in ("__unset__", None):
+                last_step_group = None
+
             step_title = st.title.strip() if st.title else f"Schritt {st.step_number}"
             dur_html = ""
             if st.duration_minutes and st.duration_minutes > 0:
@@ -2170,6 +2182,16 @@ def _build_styles() -> dict[str, ParagraphStyle]:
             fontSize=10.8,
             leading=14.5,
             textColor=INK_DARK,
+        ),
+        "step_group_heading": ParagraphStyle(
+            "StepGroupHeading",
+            parent=base["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=8.5,
+            leading=11.5,
+            textColor=ACCENT_DARK,
+            spaceBefore=4,
+            spaceAfter=1,
         ),
         "body": ParagraphStyle(
             "Body",

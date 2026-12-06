@@ -50,11 +50,19 @@ def _make_image_bytes(
     return buf.getvalue()
 
 
-def _make_ingredient(name: str, amount: float, unit: str, sort_order: int = 0, note: str | None = None):
+def _make_ingredient(
+    name: str,
+    amount: float,
+    unit: str,
+    sort_order: int = 0,
+    note: str | None = None,
+    group_name: str | None = None,
+):
     return SimpleNamespace(
         amount=amount,
         unit=unit,
         note=note,
+        group_name=group_name,
         sort_order=sort_order,
         ingredient=SimpleNamespace(name=name),
     )
@@ -77,9 +85,11 @@ def _make_step(
     duration_type: str = "active",
     step_ingredients=None,
     image_ids=None,
+    group_name: str | None = None,
 ):
     return SimpleNamespace(
         step_number=step_number,
+        group_name=group_name,
         title=title,
         instruction=instruction,
         duration_minutes=duration_minutes,
@@ -325,3 +335,28 @@ def test_stress_many_ingredients_and_corrupted_images() -> None:
     pdf_bytes = build_cookbook_pdf("TestKüche", [recipe], imgs)
     assert pdf_bytes.startswith(b"%PDF-")
     assert _count_pdf_pages(pdf_bytes) >= 3
+
+
+def test_grouped_ingredients_and_steps_pdf() -> None:
+    ings = [
+        _make_ingredient("Dinkelmehl Type 630", 250, "g", 0, group_name="Für den Teig"),
+        _make_ingredient("Butter", 120, "g", 1, group_name="Für den Teig"),
+        _make_ingredient("Orangen", 2, "Stück", 2, group_name="Für die Füllung"),
+        _make_ingredient("Kuvertüre Zartbitter", 150, "g", 3, group_name="Für die Glasur"),
+    ]
+    steps = [
+        _make_step(1, "Teig kneten", "Alles verkneten.", duration_minutes=10, group_name="Teig"),
+        _make_step(2, "Backen", "Im Ofen backen.", duration_minutes=30, group_name="Backen & Glasur"),
+    ]
+    recipe = _make_recipe(
+        title="Gruppierter Orangenkuchen",
+        ingredients=ings,
+        steps=steps,
+        equipment=["Backofen", "Springform"],
+    )
+    pdf_bytes = build_cookbook_pdf("GruppenKüche", [recipe], {})
+    assert pdf_bytes.startswith(b"%PDF-")
+    corpus = _extract_pdf_text_corpus(pdf_bytes).upper()
+    assert "DEN TEIG" in corpus
+    assert "DIE GLASUR" in corpus
+    assert "BACKEN & GLASUR" in corpus

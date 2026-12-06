@@ -65,6 +65,16 @@ class Recipe(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     ratings: Mapped[list["RecipeRating"]] = relationship(
         back_populates="recipe", cascade="all, delete-orphan"
     )
+    notes: Mapped[list["RecipeNote"]] = relationship(
+        back_populates="recipe",
+        cascade="all, delete-orphan",
+        order_by="RecipeNote.created_at.desc()",
+    )
+    share_links: Mapped[list["RecipeShareLink"]] = relationship(
+        back_populates="recipe",
+        cascade="all, delete-orphan",
+        order_by="RecipeShareLink.created_at.desc()",
+    )
 
 
 class RecipeIngredient(Base, UUIDPrimaryKeyMixin):
@@ -79,6 +89,7 @@ class RecipeIngredient(Base, UUIDPrimaryKeyMixin):
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     unit: Mapped[str] = mapped_column(String(40), default="g", nullable=False)
     note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    group_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     recipe: Mapped["Recipe"] = relationship(back_populates="ingredients")
@@ -92,6 +103,7 @@ class RecipeStep(Base, UUIDPrimaryKeyMixin):
         String(36), ForeignKey("recipes.id", ondelete="CASCADE"), index=True, nullable=False
     )
     step_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    group_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     title: Mapped[str | None] = mapped_column(String(160), nullable=True)
     instruction: Mapped[str] = mapped_column(Text, default="", nullable=False)
     duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -184,3 +196,54 @@ class RecipeRating(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
 
     recipe: Mapped["Recipe"] = relationship(back_populates="ratings")
+
+
+class RecipeNote(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "recipe_notes"
+
+    recipe_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("recipes.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    household_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("households.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    author_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    note_type: Mapped[str] = mapped_column(
+        String(20), default="note", server_default="note", nullable=False
+    )
+    content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    cooked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    recipe: Mapped["Recipe"] = relationship(back_populates="notes")
+    author: Mapped["User | None"] = relationship()
+
+
+class RecipeShareLink(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "recipe_share_links"
+
+    recipe_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("recipes.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    household_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("households.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    token: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    access_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_accessed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    recipe: Mapped["Recipe"] = relationship(back_populates="share_links")

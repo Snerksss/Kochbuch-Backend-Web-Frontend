@@ -6,11 +6,14 @@ from app.models.recipe import (
     RecipeEquipment,
     RecipeIngredient,
     RecipeLabel,
+    RecipeNote,
     RecipeRating,
+    RecipeShareLink,
     RecipeStep,
     RecipeStepImage,
     RecipeStepIngredient,
 )
+from app.models.shopping_list import ShoppingListItem
 from app.models.user import RegistrationKey, User, UserSession
 
 __all__ = [
@@ -31,5 +34,8 @@ __all__ = [
     "RecipeLabel",
     "RecipeEquipment",
     "RecipeRating",
+    "RecipeNote",
+    "RecipeShareLink",
+    "ShoppingListItem",
     "StoredImage",
 ]

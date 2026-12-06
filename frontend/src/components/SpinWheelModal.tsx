@@ -103,7 +103,7 @@ export function SpinWheelModal({ recipes, onClose }: SpinWheelModalProps) {
             <div className="relative w-[300px] h-[300px] sm:w-[360px] sm:h-[360px] flex items-center justify-center">
               {/* Top Pointer */}
               <div className="absolute -top-2 left-1/2 -translate-x-1/2 z-20">
-                <div className="w-0 h-0 border-l-[14px] border-r-[14px] border-t-[24px] border-l-transparent border-r-transparent border-t-stone-900 drop-shadow-md" />
+                <div className="w-0 h-0 border-l-[14px] border-r-[14px] border-t-[24px] border-l-transparent border-r-transparent border-t-stone-900 dark:border-t-stone-100 drop-shadow-md" />
               </div>
 
               {/* Rotating SVG */}

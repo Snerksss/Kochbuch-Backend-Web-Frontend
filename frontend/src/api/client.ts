@@ -3,14 +3,24 @@ import type {
   Household,
   HouseholdMember,
   Ingredient,
+  IngredientCategory,
   IngredientFilterMode,
   InviteResponse,
   Label,
+  PublicSharedRecipe,
   RecipeDetail,
+  RecipeNote,
+  RecipeNoteType,
   RecipePayload,
+  RecipeShareLink,
   RecipeSummary,
   RegistrationKeyInfo,
+  ShareDurationPreset,
+  ShoppingListFromRecipeResponse,
+  ShoppingListItem,
+  ShoppingListResponse,
   TokenResponse,
+  TrashedHousehold,
   UploadedImage,
   User,
   ValidateRegistrationKeyResponse,
@@ -185,8 +195,15 @@ export const api = {
 
   // Households
   listHouseholds: () => request<Household[]>("/households"),
+  listTrashedHouseholds: () => request<TrashedHousehold[]>("/households/trash"),
   createHousehold: (name: string) =>
     request<Household>("/households", { method: "POST", body: JSON.stringify({ name }) }),
+  deleteHousehold: (householdId: string) =>
+    request<TrashedHousehold>(`/households/${householdId}`, { method: "DELETE" }),
+  restoreHousehold: (householdId: string) =>
+    request<Household>(`/households/${householdId}/restore`, { method: "POST" }),
+  permanentlyDeleteHousehold: (householdId: string) =>
+    request<void>(`/households/${householdId}/permanent`, { method: "DELETE" }),
   listMembers: (householdId: string) =>
     request<HouseholdMember[]>(`/households/${householdId}/members`),
   createInvite: (householdId: string) =>
@@ -200,14 +217,29 @@ export const api = {
     request<void>(`/households/${householdId}/members/${userId}`, { method: "DELETE" }),
 
   // Catalog
-  listIngredients: (q?: string) => {
-    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
-    return request<Ingredient[]>(`/catalog/ingredients${qs}`);
+  listIngredientCategories: () =>
+    request<IngredientCategory[]>("/catalog/ingredient-categories"),
+  listIngredients: (q?: string, category?: string) => {
+    const sp = new URLSearchParams();
+    if (q) sp.set("q", q);
+    if (category) sp.set("category", category);
+    const qs = sp.toString();
+    return request<Ingredient[]>(`/catalog/ingredients${qs ? `?${qs}` : ""}`);
   },
-  createIngredient: (name: string, is_pantry_staple = false) =>
+  createIngredient: (body: {
+    name: string;
+    category?: string;
+    is_pantry_staple?: boolean;
+    scope?: "household" | "global";
+  }) =>
     request<Ingredient>("/catalog/ingredients", {
       method: "POST",
-      body: JSON.stringify({ name, is_pantry_staple }),
+      body: JSON.stringify({
+        name: body.name,
+        category: body.category ?? "other",
+        is_pantry_staple: body.is_pantry_staple ?? false,
+        scope: body.scope ?? "household",
+      }),
     }),
 
   listLabels: () => request<Label[]>("/catalog/labels"),
@@ -247,6 +279,118 @@ export const api = {
       `/recipes/${id}/rating`,
       { method: "PUT", body: JSON.stringify({ rating }) }
     ),
+
+  // Recipe Notes & Cooking Log
+  listRecipeNotes: (recipeId: string) => request<RecipeNote[]>(`/recipes/${recipeId}/notes`),
+  createRecipeNote: (
+    recipeId: string,
+    body: { content?: string; note_type?: RecipeNoteType; cooked_at?: string | null }
+  ) =>
+    request<RecipeNote>(`/recipes/${recipeId}/notes`, {
+      method: "POST",
+      body: JSON.stringify({
+        content: body.content ?? "",
+        note_type: body.note_type ?? "note",
+        cooked_at: body.cooked_at ?? null,
+      }),
+    }),
+  updateRecipeNote: (
+    recipeId: string,
+    noteId: string,
+    body: { content?: string; note_type?: RecipeNoteType; cooked_at?: string | null }
+  ) =>
+    request<RecipeNote>(`/recipes/${recipeId}/notes/${noteId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteRecipeNote: (recipeId: string, noteId: string) =>
+    request<void>(`/recipes/${recipeId}/notes/${noteId}`, { method: "DELETE" }),
+
+  // Public Share Links
+  listShareLinks: (recipeId: string) =>
+    request<RecipeShareLink[]>(`/recipes/${recipeId}/shares`),
+  createShareLink: (
+    recipeId: string,
+    body: { duration_preset: ShareDurationPreset; expires_at?: string | null; label?: string | null }
+  ) =>
+    request<RecipeShareLink>(`/recipes/${recipeId}/shares`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revokeShareLink: (recipeId: string, shareId: string) =>
+    request<RecipeShareLink>(`/recipes/${recipeId}/shares/${shareId}/revoke`, {
+      method: "POST",
+    }),
+  deleteShareLink: (recipeId: string, shareId: string) =>
+    request<void>(`/recipes/${recipeId}/shares/${shareId}`, { method: "DELETE" }),
+
+  getPublicSharedRecipe: async (token: string): Promise<PublicSharedRecipe> => {
+    const resp = await fetch(`${API_BASE}/api/v1/share/${encodeURIComponent(token)}`, {
+      method: "GET",
+    });
+    if (!resp.ok) {
+      let detail = `Freigabe nicht gefunden (${resp.status})`;
+      try {
+        const errBody = await resp.json();
+        if (errBody?.detail && typeof errBody.detail === "string") {
+          detail = errBody.detail;
+        }
+      } catch {
+        // ignore
+      }
+      throw new ApiError(resp.status, detail);
+    }
+    return resp.json() as Promise<PublicSharedRecipe>;
+  },
+
+  // Shopping List
+  getShoppingList: () => request<ShoppingListResponse>("/shopping-list"),
+  addShoppingItem: (body: {
+    ingredient_id?: string | null;
+    custom_name?: string | null;
+    category?: string | null;
+    amount?: number | null;
+    unit?: string | null;
+    note?: string | null;
+    merge_existing?: boolean;
+  }) =>
+    request<ShoppingListItem>("/shopping-list/items", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  addRecipeToShoppingList: (
+    recipeId: string,
+    body: {
+      scale_factor: number;
+      exclude_pantry_staples: boolean;
+      recipe_ingredient_ids?: string[];
+    }
+  ) =>
+    request<ShoppingListFromRecipeResponse>(`/shopping-list/from-recipe/${recipeId}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateShoppingItem: (
+    itemId: string,
+    body: {
+      custom_name?: string;
+      category?: string;
+      amount?: number;
+      unit?: string;
+      note?: string;
+      is_checked?: boolean;
+    }
+  ) =>
+    request<ShoppingListItem>(`/shopping-list/items/${itemId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteShoppingItem: (itemId: string) =>
+    request<void>(`/shopping-list/items/${itemId}`, { method: "DELETE" }),
+  clearCheckedShoppingItems: () =>
+    request<{ deleted_count: number }>("/shopping-list/checked", { method: "DELETE" }),
+  clearShoppingList: () =>
+    request<{ deleted_count: number }>("/shopping-list", { method: "DELETE" }),
 
   // Images
   uploadImage: (file: File) => {
@@ -289,5 +433,30 @@ export const api = {
       created_labels: number;
       created_equipment: number;
     }>("/cookbook/import/zip", { method: "POST", body: fd });
+  },
+
+  fetchAgentGuide: async (includeCatalog = true): Promise<{ text: string; filename: string }> => {
+    const headers = new Headers();
+    const token = getStoredToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const hhId = getStoredHouseholdId();
+    if (hhId) headers.set("X-Household-Id", hhId);
+
+    const resp = await fetch(
+      `${API_BASE}/api/v1/cookbook/agent-guide.md?include_catalog=${includeCatalog ? "true" : "false"}&download=true`,
+      {
+        method: "GET",
+        headers,
+        credentials: "include",
+      }
+    );
+    if (!resp.ok) {
+      throw new ApiError(resp.status, `Agent-Anleitung konnte nicht geladen werden (${resp.status})`);
+    }
+    const cd = resp.headers.get("Content-Disposition") ?? "";
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename = match?.[1] ?? "agent-import-guide.md";
+    const text = await resp.text();
+    return { text, filename };
   },
 };

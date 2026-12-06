@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import fnmatch
 import re
 from difflib import SequenceMatcher
@@ -10,12 +11,13 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_current_household, get_current_user
 from app.db.session import get_db
-from app.models.household import Household
+from app.models.household import Household, HouseholdMember
 from app.models.recipe import (
     Recipe,
     RecipeEquipment,
     RecipeIngredient,
     RecipeLabel,
+    RecipeNote,
     RecipeRating,
     RecipeStep,
     RecipeStepImage,
@@ -29,6 +31,9 @@ from app.schemas.recipe import (
     RecipeCreate,
     RecipeDetailResponse,
     RecipeIngredientResponse,
+    RecipeNoteCreate,
+    RecipeNoteResponse,
+    RecipeNoteUpdate,
     RecipeStepIngredientResponse,
     RecipeStepResponse,
     RecipeSummaryResponse,
@@ -49,6 +54,7 @@ def _recipe_load_options():
         .selectinload(RecipeIngredient.ingredient),
         selectinload(Recipe.steps).selectinload(RecipeStep.images),
         selectinload(Recipe.ratings),
+        selectinload(Recipe.notes),
     ]
 
 
@@ -72,8 +78,17 @@ def _compute_total_time(recipe: Recipe) -> int | None:
     return sum(parts) if parts else None
 
 
+def _compute_cooking_stats(recipe: Recipe) -> tuple[datetime | None, int]:
+    cooked_notes = [n for n in recipe.notes if n.note_type == "cooked"]
+    if not cooked_notes:
+        return None, 0
+    timestamps = [n.cooked_at or n.created_at for n in cooked_notes]
+    return max(timestamps), len(cooked_notes)
+
+
 def _to_summary(recipe: Recipe, user_id: str) -> RecipeSummaryResponse:
     avg, count, mine = _compute_rating_stats(recipe, user_id)
+    last_cooked_at, cook_count = _compute_cooking_stats(recipe)
     return RecipeSummaryResponse(
         id=recipe.id,
         household_id=recipe.household_id,
@@ -94,6 +109,8 @@ def _to_summary(recipe: Recipe, user_id: str) -> RecipeSummaryResponse:
         equipment=[EquipmentResponse.model_validate(link.equipment) for link in recipe.equipment_links],
         ingredient_count=len(recipe.ingredients),
         step_count=len(recipe.steps),
+        last_cooked_at=last_cooked_at,
+        cook_count=cook_count,
         created_at=recipe.created_at,
         updated_at=recipe.updated_at,
     )
@@ -106,10 +123,12 @@ def _to_detail(recipe: Recipe, user_id: str) -> RecipeDetailResponse:
             id=ri.id,
             ingredient_id=ri.ingredient_id,
             ingredient_name=ri.ingredient.name,
+            category=ri.ingredient.category,
             is_pantry_staple=ri.ingredient.is_pantry_staple,
             amount=ri.amount,
             unit=ri.unit,
             note=ri.note,
+            group_name=ri.group_name,
             sort_order=ri.sort_order,
         )
         for ri in sorted(recipe.ingredients, key=lambda x: x.sort_order)
@@ -142,6 +161,7 @@ def _to_detail(recipe: Recipe, user_id: str) -> RecipeDetailResponse:
             RecipeStepResponse(
                 id=step.id,
                 step_number=step.step_number,
+                group_name=step.group_name,
                 title=step.title,
                 instruction=step.instruction,
                 duration_minutes=step.duration_minutes,
@@ -246,6 +266,7 @@ def _sync_relations(
                 amount=ing_in.amount,
                 unit=ing_in.unit.strip(),
                 note=ing_in.note.strip() if ing_in.note else None,
+                group_name=ing_in.group_name.strip() if ing_in.group_name and ing_in.group_name.strip() else None,
                 sort_order=ing_in.sort_order if ing_in.sort_order else idx,
             )
             new_ings.append(ri)
@@ -264,6 +285,7 @@ def _sync_relations(
             step = RecipeStep(
                 recipe_id=recipe.id,
                 step_number=step_in.step_number,
+                group_name=step_in.group_name.strip() if step_in.group_name and step_in.group_name.strip() else None,
                 title=step_in.title.strip() if step_in.title else None,
                 instruction=step_in.instruction,
                 duration_minutes=step_in.duration_minutes,
@@ -506,3 +528,166 @@ async def rate_recipe(
         average_rating=avg or float(body.rating),
         rating_count=count,
     )
+
+
+def _to_note_response(note: RecipeNote, author: User | None) -> RecipeNoteResponse:
+    return RecipeNoteResponse(
+        id=note.id,
+        recipe_id=note.recipe_id,
+        author_id=note.author_id,
+        author_name=author.display_name if author else None,
+        author_avatar_image_id=author.avatar_image_id if author else None,
+        note_type=note.note_type,  # type: ignore[arg-type]
+        content=note.content,
+        cooked_at=note.cooked_at,
+        created_at=note.created_at,
+        updated_at=note.updated_at,
+    )
+
+
+@router.get("/{recipe_id}/notes", response_model=list[RecipeNoteResponse])
+async def list_recipe_notes(
+    recipe_id: str,
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+) -> list[RecipeNoteResponse]:
+    await _load_recipe_or_404(db, recipe_id, household.id)
+    stmt = (
+        select(RecipeNote, User)
+        .outerjoin(User, User.id == RecipeNote.author_id)
+        .where(
+            RecipeNote.recipe_id == recipe_id,
+            RecipeNote.household_id == household.id,
+        )
+        .order_by(RecipeNote.created_at.desc())
+    )
+    rows = (await db.execute(stmt)).all()
+    return [_to_note_response(note, author) for note, author in rows]
+
+
+@router.post("/{recipe_id}/notes", response_model=RecipeNoteResponse, status_code=status.HTTP_201_CREATED)
+async def create_recipe_note(
+    recipe_id: str,
+    body: RecipeNoteCreate,
+    user: User = Depends(get_current_user),
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+) -> RecipeNoteResponse:
+    recipe = await _load_recipe_or_404(db, recipe_id, household.id)
+    content = body.content.strip()
+    if body.note_type == "note" and not content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bitte gib einen Notiztext ein",
+        )
+    cooked_at = body.cooked_at
+    if body.note_type == "cooked" and cooked_at is None:
+        cooked_at = datetime.now(timezone.utc)
+
+    note = RecipeNote(
+        recipe_id=recipe.id,
+        household_id=household.id,
+        author_id=user.id,
+        note_type=body.note_type,
+        content=content,
+        cooked_at=cooked_at,
+    )
+    db.add(note)
+    await db.commit()
+    await db.refresh(note)
+    return _to_note_response(note, user)
+
+
+@router.patch("/{recipe_id}/notes/{note_id}", response_model=RecipeNoteResponse)
+async def update_recipe_note(
+    recipe_id: str,
+    note_id: str,
+    body: RecipeNoteUpdate,
+    user: User = Depends(get_current_user),
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+) -> RecipeNoteResponse:
+    note = (
+        await db.execute(
+            select(RecipeNote).where(
+                RecipeNote.id == note_id,
+                RecipeNote.recipe_id == recipe_id,
+                RecipeNote.household_id == household.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not note:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notiz nicht gefunden")
+
+    if note.author_id != user.id:
+        member = (
+            await db.execute(
+                select(HouseholdMember).where(
+                    HouseholdMember.household_id == household.id,
+                    HouseholdMember.user_id == user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not member or member.role != "owner":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Nur der Autor oder Eigentümer kann diese Notiz bearbeiten",
+            )
+
+    if body.note_type is not None:
+        note.note_type = body.note_type
+    if body.content is not None:
+        note.content = body.content.strip()
+    if note.note_type == "note" and not note.content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bitte gib einen Notiztext ein",
+        )
+    if body.cooked_at is not None:
+        note.cooked_at = body.cooked_at
+    elif note.note_type == "cooked" and note.cooked_at is None:
+        note.cooked_at = datetime.now(timezone.utc)
+
+    await db.commit()
+    await db.refresh(note)
+    author = await db.get(User, note.author_id) if note.author_id else None
+    return _to_note_response(note, author)
+
+
+@router.delete("/{recipe_id}/notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_recipe_note(
+    recipe_id: str,
+    note_id: str,
+    user: User = Depends(get_current_user),
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    note = (
+        await db.execute(
+            select(RecipeNote).where(
+                RecipeNote.id == note_id,
+                RecipeNote.recipe_id == recipe_id,
+                RecipeNote.household_id == household.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if not note:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notiz nicht gefunden")
+
+    if note.author_id != user.id:
+        member = (
+            await db.execute(
+                select(HouseholdMember).where(
+                    HouseholdMember.household_id == household.id,
+                    HouseholdMember.user_id == user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not member or member.role != "owner":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Nur der Autor oder Eigentümer kann diese Notiz löschen",
+            )
+
+    await db.delete(note)
+    await db.commit()

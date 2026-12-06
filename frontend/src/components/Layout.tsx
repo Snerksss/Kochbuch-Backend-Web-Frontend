@@ -1,9 +1,10 @@
-import React from "react";
-import { Link, useLocation } from "react-router-dom";
-import { BookOpen, ChefHat, LogOut, Moon, Plus, Sun, Users } from "lucide-react";
+import React, { useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { BookOpen, ChefHat, LogOut, Moon, Plus, ShoppingCart, Sun, Users } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { getImageUrl } from "../utils/format";
+import { RecipeWizardModal } from "./RecipeWizardModal";
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -14,6 +15,17 @@ export function Layout({ children, onNewRecipe }: LayoutProps) {
   const { user, households, activeHousehold, selectHousehold, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const location = useLocation();
+  const navigate = useNavigate();
+  const [wizardOpen, setWizardOpen] = useState(false);
+
+  const handleNewRecipeClick = () => {
+    if (!activeHousehold) return;
+    if (onNewRecipe) {
+      onNewRecipe();
+    } else {
+      setWizardOpen(true);
+    }
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-stone-50 text-stone-900 dark:bg-stone-950 dark:text-stone-100 transition-colors">
@@ -63,6 +75,18 @@ export function Layout({ children, onNewRecipe }: LayoutProps) {
             </Link>
 
             <Link
+              to="/shopping-list"
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                location.pathname === "/shopping-list"
+                  ? "bg-orange-50 dark:bg-orange-950/60 text-orange-700 dark:text-orange-300"
+                  : "text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800"
+              }`}
+            >
+              <ShoppingCart className="h-4 w-4" />
+              <span className="hidden md:inline">Einkaufsliste</span>
+            </Link>
+
+            <Link
               to="/household"
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
                 location.pathname === "/household"
@@ -74,16 +98,20 @@ export function Layout({ children, onNewRecipe }: LayoutProps) {
               <span className="hidden md:inline">Haushalt</span>
             </Link>
 
-            {onNewRecipe && (
-              <button
-                type="button"
-                onClick={onNewRecipe}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-orange-700 active:scale-[0.98] transition cursor-pointer"
-              >
-                <Plus className="h-4 w-4" />
-                <span className="hidden sm:inline">Neues Rezept</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleNewRecipeClick}
+              disabled={!activeHousehold}
+              title={
+                activeHousehold
+                  ? "Neues Rezept erstellen"
+                  : "Bitte zuerst ein Kochbuch anlegen oder wiederherstellen"
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-orange-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-orange-700 active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span className="hidden sm:inline">Neues Rezept</span>
+            </button>
 
             <button
               type="button"
@@ -134,6 +162,16 @@ export function Layout({ children, onNewRecipe }: LayoutProps) {
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
         {children}
       </main>
+
+      {wizardOpen && (
+        <RecipeWizardModal
+          onClose={() => setWizardOpen(false)}
+          onSaved={(saved) => {
+            setWizardOpen(false);
+            navigate(`/recipes/${saved.id}`);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -15,6 +15,7 @@ import {
 import { api } from "../api/client";
 import type {
   Difficulty,
+  Ingredient,
   RecipeDetail,
   RecipePayload,
   RecipeStatus,
@@ -22,6 +23,7 @@ import type {
   YieldType,
 } from "../types";
 import { formatAmount, getImageUrl } from "../utils/format";
+import { NewIngredientModal } from "./NewIngredientModal";
 import { StepTextRenderer } from "./StepTextRenderer";
 
 interface RecipeWizardModalProps {
@@ -37,6 +39,7 @@ interface WizardIngredient {
   amount: number;
   unit: string;
   note: string;
+  groupName: string;
 }
 
 interface WizardStepIngredient {
@@ -49,6 +52,7 @@ interface WizardStepIngredient {
 
 interface WizardStep {
   id: string;
+  groupName: string;
   title: string;
   instruction: string;
   durationMinutes: string;
@@ -110,15 +114,25 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
       amount: ri.amount,
       unit: ri.unit,
       note: ri.note ?? "",
+      groupName: ri.group_name ?? "",
     }));
   });
   const [ingSearch, setIngSearch] = useState("");
   const [ingAmount, setIngAmount] = useState("100");
   const [ingUnit, setIngUnit] = useState("g");
   const [ingNote, setIngNote] = useState("");
+  const [ingGroup, setIngGroup] = useState("");
   const [selectedCatalogIng, setSelectedCatalogIng] = useState<{ id: string; name: string } | null>(
     null
   );
+  const [newIngWizardOpen, setNewIngWizardOpen] = useState(false);
+  const [newIngInitialName, setNewIngInitialName] = useState("");
+  const [pendingIngAdd, setPendingIngAdd] = useState<{
+    amount: number;
+    unit: string;
+    note: string;
+    groupName: string;
+  } | null>(null);
 
   // Step 2: Steps
   const [steps, setSteps] = useState<WizardStep[]>(() => {
@@ -126,6 +140,7 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
       return [
         {
           id: uid("step"),
+          groupName: "",
           title: "",
           instruction: "",
           durationMinutes: "",
@@ -137,6 +152,7 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
     }
     return initialRecipe.steps.map((s) => ({
       id: s.id,
+      groupName: s.group_name ?? "",
       title: s.title ?? "",
       instruction: s.instruction,
       durationMinutes: s.duration_minutes != null ? String(s.duration_minutes) : "",
@@ -194,12 +210,16 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
     },
   });
 
-  const createIngredientMutation = useMutation({
-    mutationFn: (name: string) => api.createIngredient(name),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["catalog", "ingredients"] });
-    },
-  });
+  const groupSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    for (const i of ingredients) {
+      if (i.groupName.trim()) set.add(i.groupName.trim());
+    }
+    for (const s of steps) {
+      if (s.groupName.trim()) set.add(s.groupName.trim());
+    }
+    return Array.from(set);
+  }, [ingredients, steps]);
 
   // Compute remaining percentage for each ingredient across all steps
   const usedPercentByIng = useMemo(() => {
@@ -262,6 +282,32 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
     }
   };
 
+  const appendIngredientRow = (
+    ing: { id: string; name: string },
+    amountNum: number,
+    unit: string,
+    note: string,
+    groupName: string
+  ) => {
+    setError(null);
+    setIngredients((prev) => [
+      ...prev,
+      {
+        clientId: uid("ing"),
+        ingredientId: ing.id,
+        ingredientName: ing.name,
+        amount: amountNum,
+        unit: unit.trim() || "g",
+        note: note.trim(),
+        groupName: groupName.trim(),
+      },
+    ]);
+    setSelectedCatalogIng(null);
+    setIngSearch("");
+    setIngAmount("100");
+    setIngNote("");
+  };
+
   const handleAddIngredient = async () => {
     const amountNum = parseFloat(ingAmount.replace(",", "."));
     if (!Number.isFinite(amountNum) || amountNum <= 0) {
@@ -282,27 +328,37 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
       if (exact) {
         target = { id: exact.id, name: exact.name };
       } else {
-        const created = await createIngredientMutation.mutateAsync(trimmed);
-        target = { id: created.id, name: created.name };
+        // Launch New Ingredient Wizard so user assigns category & global/household scope
+        setPendingIngAdd({
+          amount: amountNum,
+          unit: ingUnit.trim() || "g",
+          note: ingNote.trim(),
+          groupName: ingGroup.trim(),
+        });
+        setNewIngInitialName(trimmed);
+        setNewIngWizardOpen(true);
+        return;
       }
     }
 
-    setError(null);
-    setIngredients((prev) => [
-      ...prev,
-      {
-        clientId: uid("ing"),
-        ingredientId: target!.id,
-        ingredientName: target!.name,
-        amount: amountNum,
-        unit: ingUnit.trim() || "g",
-        note: ingNote.trim(),
-      },
-    ]);
-    setSelectedCatalogIng(null);
-    setIngSearch("");
-    setIngAmount("100");
-    setIngNote("");
+    appendIngredientRow(target, amountNum, ingUnit, ingNote, ingGroup);
+  };
+
+  const handleWizardIngredientCreated = (created: Ingredient) => {
+    setNewIngWizardOpen(false);
+    if (pendingIngAdd) {
+      appendIngredientRow(
+        { id: created.id, name: created.name },
+        pendingIngAdd.amount,
+        pendingIngAdd.unit,
+        pendingIngAdd.note,
+        pendingIngAdd.groupName
+      );
+      setPendingIngAdd(null);
+    } else {
+      setSelectedCatalogIng({ id: created.id, name: created.name });
+      setIngSearch(created.name);
+    }
   };
 
   const openIngredientPicker = (stepId: string) => {
@@ -413,12 +469,14 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
         amount: ing.amount,
         unit: ing.unit,
         note: ing.note || null,
+        group_name: ing.groupName.trim() || null,
         sort_order: idx,
       })),
       steps: steps
         .filter((s) => s.instruction.trim() || s.title.trim() || s.imageIds.length > 0)
         .map((s, idx) => ({
           step_number: idx + 1,
+          group_name: s.groupName.trim() || null,
           title: s.title.trim() || null,
           instruction: s.instruction,
           duration_minutes: s.durationMinutes ? parseInt(s.durationMinutes, 10) : null,
@@ -887,9 +945,17 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
                         {!catalogIngredients.some(
                           (c) => c.name.toLowerCase() === ingSearch.trim().toLowerCase()
                         ) && (
-                          <div className="border-t border-stone-100 px-3 py-2 text-xs text-orange-700 font-medium">
-                            + „{ingSearch.trim()}“ wird beim Hinzufügen neu angelegt
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPendingIngAdd(null);
+                              setNewIngInitialName(ingSearch.trim());
+                              setNewIngWizardOpen(true);
+                            }}
+                            className="w-full border-t border-stone-100 px-3 py-2 text-left text-xs text-orange-700 font-semibold hover:bg-orange-50 cursor-pointer"
+                          >
+                            + „{ingSearch.trim()}“ als neue Zutat mit Kategorie anlegen…
+                          </button>
                         )}
                       </div>
                     )}
@@ -934,6 +1000,19 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
                       className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
                     />
                   </div>
+                  <div className="sm:col-span-6">
+                    <label className="block text-xs font-medium text-stone-600 mb-1">
+                      Zutaten-Gruppe (optional)
+                    </label>
+                    <input
+                      type="text"
+                      list="recipe-group-suggestions"
+                      value={ingGroup}
+                      onChange={(e) => setIngGroup(e.target.value)}
+                      placeholder="z. B. Für den Teig, Für die Sauce..."
+                      className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
+                    />
+                  </div>
                 </div>
                 <div className="flex justify-end">
                   <button
@@ -963,7 +1042,7 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
                         key={ing.clientId}
                         className="flex items-center justify-between gap-3 px-4 py-3"
                       >
-                        <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
                           <span className="rounded-lg bg-orange-100 px-2.5 py-1 text-sm font-bold text-orange-800 shrink-0">
                             {formatAmount(ing.amount)} {ing.unit}
                           </span>
@@ -972,6 +1051,11 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
                           </span>
                           {ing.note && (
                             <span className="text-xs text-stone-500 truncate">({ing.note})</span>
+                          )}
+                          {ing.groupName && (
+                            <span className="rounded-full bg-stone-100 border border-stone-200 px-2 py-0.5 text-[11px] font-semibold text-stone-600">
+                              {ing.groupName}
+                            </span>
                           )}
                         </div>
                         <button
@@ -1046,6 +1130,23 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
                         </button>
                       )}
                     </div>
+                  </div>
+
+                  <div>
+                    <input
+                      type="text"
+                      list="recipe-group-suggestions"
+                      value={st.groupName}
+                      onChange={(e) =>
+                        setSteps((prev) =>
+                          prev.map((x) =>
+                            x.id === st.id ? { ...x, groupName: e.target.value } : x
+                          )
+                        )
+                      }
+                      placeholder="Schritt-Gruppe (optional, z. B. Teig zubereiten, Backen & Glasur)"
+                      className="w-full sm:w-80 rounded-xl border border-stone-200 px-3 py-1.5 text-xs focus:border-orange-500 focus:outline-none"
+                    />
                   </div>
 
                   {/* Step Instruction Textarea */}
@@ -1263,6 +1364,7 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
                     ...prev,
                     {
                       id: uid("step"),
+                      groupName: "",
                       title: "",
                       instruction: "",
                       durationMinutes: "",
@@ -1374,6 +1476,22 @@ export function RecipeWizardModal({ initialRecipe, onClose, onSaved }: RecipeWiz
           </div>
         </div>
       </div>
+
+      <datalist id="recipe-group-suggestions">
+        {groupSuggestions.map((g) => (
+          <option key={g} value={g} />
+        ))}
+      </datalist>
+
+      <NewIngredientModal
+        open={newIngWizardOpen}
+        initialName={newIngInitialName}
+        onClose={() => {
+          setNewIngWizardOpen(false);
+          setPendingIngAdd(null);
+        }}
+        onCreated={handleWizardIngredientCreated}
+      />
     </div>
   );
 }

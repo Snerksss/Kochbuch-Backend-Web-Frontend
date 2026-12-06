@@ -17,6 +17,7 @@ import { Layout } from "../components/Layout";
 import { RecipeWizardModal } from "../components/RecipeWizardModal";
 import { SpinWheelModal } from "../components/SpinWheelModal";
 import { StarRating } from "../components/StarRating";
+import { useAuth } from "../context/AuthContext";
 import type { Difficulty, IngredientFilterMode, RecipeStatus } from "../types";
 import {
   difficultyBadgeClass,
@@ -28,6 +29,7 @@ import {
 
 export function RecipesPage() {
   const navigate = useNavigate();
+  const { activeHousehold } = useAuth();
 
   const [search, setSearch] = useState("");
   const [statusTab, setStatusTab] = useState<RecipeStatus>("published");
@@ -47,14 +49,17 @@ export function RecipesPage() {
   const { data: labels = [] } = useQuery({
     queryKey: ["catalog", "labels"],
     queryFn: api.listLabels,
+    enabled: Boolean(activeHousehold?.id),
   });
   const { data: ingredients = [] } = useQuery({
     queryKey: ["catalog", "ingredients"],
     queryFn: () => api.listIngredients(),
+    enabled: Boolean(activeHousehold?.id),
   });
   const { data: equipment = [] } = useQuery({
     queryKey: ["catalog", "equipment"],
     queryFn: api.listEquipment,
+    enabled: Boolean(activeHousehold?.id),
   });
 
   const queryParams = useMemo(
@@ -86,6 +91,7 @@ export function RecipesPage() {
   const { data: recipes = [], isLoading } = useQuery({
     queryKey: ["recipes", queryParams],
     queryFn: () => api.listRecipes(queryParams),
+    enabled: Boolean(activeHousehold?.id),
   });
 
   const activeFilterCount =
@@ -109,6 +115,27 @@ export function RecipesPage() {
     if (!q) return ingredients;
     return ingredients.filter((i) => i.name.toLowerCase().includes(q));
   }, [ingredients, ingFilterSearch]);
+
+  if (!activeHousehold) {
+    return (
+      <Layout>
+        <div className="mx-auto max-w-xl rounded-3xl bg-white border border-stone-200 p-8 text-center space-y-3">
+          <UtensilsCrossed className="h-10 w-10 text-stone-400 mx-auto" />
+          <h1 className="text-xl font-bold text-stone-900">Kein aktives Kochbuch</h1>
+          <p className="text-sm text-stone-500">
+            Lege ein neues Kochbuch an oder stelle ein gelöschtes Kochbuch aus dem Papierkorb
+            wieder her.
+          </p>
+          <Link
+            to="/household"
+            className="inline-flex items-center rounded-xl bg-orange-600 px-4 py-2 text-sm font-bold text-white hover:bg-orange-700"
+          >
+            Zu Haushalt & Papierkorb
+          </Link>
+        </div>
+      </Layout>
+    );
+  }
 
   return (
     <Layout onNewRecipe={() => setWizardOpen(true)}>
@@ -199,7 +226,28 @@ export function RecipesPage() {
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
           {labels.map((lbl) => {
             const active = selectedLabels.includes(lbl.id);
-            return (
+            if (!activeHousehold) {
+    return (
+      <Layout>
+        <div className="mx-auto max-w-xl rounded-3xl bg-white border border-stone-200 p-8 text-center space-y-3">
+          <UtensilsCrossed className="h-10 w-10 text-stone-400 mx-auto" />
+          <h1 className="text-xl font-bold text-stone-900">Kein aktives Kochbuch</h1>
+          <p className="text-sm text-stone-500">
+            Lege ein neues Kochbuch an oder stelle ein gelöschtes Kochbuch aus dem Papierkorb
+            wieder her.
+          </p>
+          <Link
+            to="/household"
+            className="inline-flex items-center rounded-xl bg-orange-600 px-4 py-2 text-sm font-bold text-white hover:bg-orange-700"
+          >
+            Zu Haushalt & Papierkorb
+          </Link>
+        </div>
+      </Layout>
+    );
+  }
+
+  return (
               <button
                 key={lbl.id}
                 type="button"
@@ -304,7 +352,28 @@ export function RecipesPage() {
               <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto">
                 {filteredCatalogIngredients.map((ing) => {
                   const active = selectedIngredients.includes(ing.id);
-                  return (
+                  if (!activeHousehold) {
+    return (
+      <Layout>
+        <div className="mx-auto max-w-xl rounded-3xl bg-white border border-stone-200 p-8 text-center space-y-3">
+          <UtensilsCrossed className="h-10 w-10 text-stone-400 mx-auto" />
+          <h1 className="text-xl font-bold text-stone-900">Kein aktives Kochbuch</h1>
+          <p className="text-sm text-stone-500">
+            Lege ein neues Kochbuch an oder stelle ein gelöschtes Kochbuch aus dem Papierkorb
+            wieder her.
+          </p>
+          <Link
+            to="/household"
+            className="inline-flex items-center rounded-xl bg-orange-600 px-4 py-2 text-sm font-bold text-white hover:bg-orange-700"
+          >
+            Zu Haushalt & Papierkorb
+          </Link>
+        </div>
+      </Layout>
+    );
+  }
+
+  return (
                     <button
                       key={ing.id}
                       type="button"
@@ -380,7 +449,28 @@ export function RecipesPage() {
                 <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
                   {equipment.map((eq) => {
                     const active = selectedEquipment.includes(eq.id);
-                    return (
+                    if (!activeHousehold) {
+    return (
+      <Layout>
+        <div className="mx-auto max-w-xl rounded-3xl bg-white border border-stone-200 p-8 text-center space-y-3">
+          <UtensilsCrossed className="h-10 w-10 text-stone-400 mx-auto" />
+          <h1 className="text-xl font-bold text-stone-900">Kein aktives Kochbuch</h1>
+          <p className="text-sm text-stone-500">
+            Lege ein neues Kochbuch an oder stelle ein gelöschtes Kochbuch aus dem Papierkorb
+            wieder her.
+          </p>
+          <Link
+            to="/household"
+            className="inline-flex items-center rounded-xl bg-orange-600 px-4 py-2 text-sm font-bold text-white hover:bg-orange-700"
+          >
+            Zu Haushalt & Papierkorb
+          </Link>
+        </div>
+      </Layout>
+    );
+  }
+
+  return (
                       <button
                         key={eq.id}
                         type="button"
@@ -443,7 +533,7 @@ export function RecipesPage() {
                 to={`/recipes/${recipe.id}`}
                 className="group flex flex-col overflow-hidden rounded-3xl bg-white border border-stone-200/90 shadow-2xs hover:shadow-lg hover:-translate-y-0.5 transition-all"
               >
-                <div className="relative h-44 w-full overflow-hidden bg-gradient-to-br from-orange-100 to-amber-50">
+                <div className="relative h-44 w-full overflow-hidden bg-gradient-to-br from-orange-100 to-amber-50 dark:from-orange-950/60 dark:to-amber-950/40">
                   {recipe.cover_image_id ? (
                     <img
                       src={getImageUrl(recipe.cover_image_id, "medium")}

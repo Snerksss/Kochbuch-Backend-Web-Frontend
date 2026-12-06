@@ -8,18 +8,23 @@ import {
   Loader2,
   RefreshCw,
   Save,
+  ShieldAlert,
   Trash2,
   User as UserIcon,
   UserPlus,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Layout } from "../components/Layout";
 import { useAuth } from "../context/AuthContext";
 import { getImageUrl } from "../utils/format";
 
 export function ProfilePage() {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, logout } = useAuth();
   const queryClient = useQueryClient();
+
+  const [logoutAllConfirmOpen, setLogoutAllConfirmOpen] = useState(false);
+  const [loggingOutAll, setLoggingOutAll] = useState(false);
 
   const [copiedRegKey, setCopiedRegKey] = useState(false);
   const [regKeyErr, setRegKeyErr] = useState<string | null>(null);
@@ -475,7 +480,48 @@ export function ProfilePage() {
             </div>
           </form>
         </div>
+
+        {/* Security: Logout all devices */}
+        <div className="rounded-3xl bg-white p-6 sm:p-8 shadow-xs border border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="h-5 w-5 text-stone-500 mt-0.5 shrink-0" />
+            <div>
+              <h3 className="text-sm font-bold text-stone-900">Sicherheit & Aktive Sitzungen</h3>
+              <p className="text-xs text-stone-500">
+                Melde alle eingeloggten Geräte ab und invalidiere alle aktiven Auth-Tokens sofort.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLogoutAllConfirmOpen(true)}
+            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 cursor-pointer shrink-0"
+          >
+            Alle Geräte abmelden
+          </button>
+        </div>
       </div>
+
+      <ConfirmDialog
+        open={logoutAllConfirmOpen}
+        title="Alle Geräte abmelden?"
+        description="Alle aktiven Sitzungen und Auth-Tokens auf sämtlichen Geräten werden sofort widerrufen. Du wirst anschließend ebenfalls abgemeldet."
+        confirmLabel="Alle abmelden"
+        cancelLabel="Abbrechen"
+        variant="danger"
+        loading={loggingOutAll}
+        onConfirm={async () => {
+          setLoggingOutAll(true);
+          try {
+            await api.logoutAll();
+            await logout();
+          } finally {
+            setLoggingOutAll(false);
+            setLogoutAllConfirmOpen(false);
+          }
+        }}
+        onCancel={() => setLogoutAllConfirmOpen(false)}
+      />
     </Layout>
   );
 }

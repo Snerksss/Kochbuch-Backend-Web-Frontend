@@ -23,6 +23,18 @@ class HouseholdResponse(BaseModel):
     created_at: datetime
 
 
+class TrashedHouseholdResponse(BaseModel):
+    id: str
+    name: str
+    role: str
+    member_count: int
+    recipe_count: int
+    created_at: datetime
+    deleted_at: datetime
+    purge_at: datetime
+    days_remaining: int
+
+
 class InviteCreateResponse(BaseModel):
     invite_code: str
     expires_at: datetime

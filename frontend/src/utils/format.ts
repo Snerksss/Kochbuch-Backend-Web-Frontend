@@ -45,3 +45,54 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
 export function getImageUrl(imageId: string, size: "thumb" | "medium" | "large" = "medium"): string {
   return `${API_BASE}/api/v1/images/${imageId}?size=${size}`;
 }
+
+export function getSharedImageUrl(
+  token: string,
+  imageId: string,
+  size: "thumb" | "medium" | "large" = "medium"
+): string {
+  return `${API_BASE}/api/v1/share/${encodeURIComponent(token)}/images/${imageId}?size=${size}`;
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return "–";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat("de-DE", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(d);
+}
+
+export function formatDate(iso: string | null | undefined): string {
+  if (!iso) return "–";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat("de-DE", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(d);
+}
+
+/**
+ * Group ingredients or steps by optional `group_name`, preserving order of first appearance.
+ */
+export function groupByGroupName<T extends { group_name?: string | null }>(
+  items: T[]
+): { groupName: string | null; items: T[] }[] {
+  const groups: { groupName: string | null; items: T[] }[] = [];
+  for (const item of items) {
+    const key = item.group_name?.trim() || null;
+    const last = groups[groups.length - 1];
+    if (last && last.groupName === key) {
+      last.items.push(item);
+    } else {
+      groups.push({ groupName: key, items: [item] });
+    }
+  }
+  return groups;
+}

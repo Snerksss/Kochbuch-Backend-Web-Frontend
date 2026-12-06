@@ -5,6 +5,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_household
+from app.db.ingredients_seed import INGREDIENT_CATEGORIES, VALID_INGREDIENT_CATEGORIES
 from app.db.seed import normalize_name
 from app.db.session import get_db
 from app.models.catalog import Equipment, Ingredient, Label
@@ -12,8 +13,10 @@ from app.models.household import Household
 from app.schemas.catalog import (
     EquipmentCreate,
     EquipmentResponse,
+    IngredientCategoryResponse,
     IngredientCreate,
     IngredientResponse,
+    IngredientUpdate,
     LabelCreate,
     LabelResponse,
 )
@@ -24,9 +27,18 @@ router = APIRouter(prefix="/catalog", tags=["catalog"])
 # ---------------- INGREDIENTS ---------------- #
 
 
+@router.get("/ingredient-categories", response_model=list[IngredientCategoryResponse])
+async def list_ingredient_categories() -> list[IngredientCategoryResponse]:
+    return [
+        IngredientCategoryResponse(key=key, label=label, sort_order=order)
+        for key, label, order in INGREDIENT_CATEGORIES
+    ]
+
+
 @router.get("/ingredients", response_model=list[IngredientResponse])
 async def list_ingredients(
     q: str | None = Query(default=None, max_length=120),
+    category: str | None = Query(default=None, max_length=40),
     household: Household = Depends(get_current_household),
     db: AsyncSession = Depends(get_db),
 ) -> list[IngredientResponse]:
@@ -35,6 +47,8 @@ async def list_ingredients(
         .where(or_(Ingredient.household_id.is_(None), Ingredient.household_id == household.id))
         .order_by(Ingredient.name.asc())
     )
+    if category and category.strip():
+        stmt = stmt.where(Ingredient.category == category.strip())
     items = list((await db.execute(stmt)).scalars().all())
 
     if q and q.strip():
@@ -54,6 +68,7 @@ async def list_ingredients(
         IngredientResponse(
             id=i.id,
             name=i.name,
+            category=i.category,
             is_pantry_staple=i.is_pantry_staple,
             is_global=i.household_id is None,
         )
@@ -67,27 +82,66 @@ async def create_ingredient(
     household: Household = Depends(get_current_household),
     db: AsyncSession = Depends(get_db),
 ) -> IngredientResponse:
+    category = body.category.strip()
+    if category not in VALID_INGREDIENT_CATEGORIES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Ungültige Zutaten-Kategorie: {category}",
+        )
+
     norm = normalize_name(body.name)
-    existing = (
+    existing_rows = (
         await db.execute(
             select(Ingredient).where(
                 Ingredient.normalized_name == norm,
                 or_(Ingredient.household_id.is_(None), Ingredient.household_id == household.id),
             )
         )
-    ).scalar_one_or_none()
-    if existing:
-        return IngredientResponse(
-            id=existing.id,
-            name=existing.name,
-            is_pantry_staple=existing.is_pantry_staple,
-            is_global=existing.household_id is None,
-        )
+    ).scalars().all()
+
+    global_existing = next((r for r in existing_rows if r.household_id is None), None)
+    private_existing = next((r for r in existing_rows if r.household_id == household.id), None)
+
+    if body.scope == "global":
+        if global_existing:
+            return IngredientResponse(
+                id=global_existing.id,
+                name=global_existing.name,
+                category=global_existing.category,
+                is_pantry_staple=global_existing.is_pantry_staple,
+                is_global=True,
+            )
+        if private_existing:
+            private_existing.household_id = None
+            private_existing.category = category
+            private_existing.is_pantry_staple = body.is_pantry_staple
+            await db.commit()
+            await db.refresh(private_existing)
+            return IngredientResponse(
+                id=private_existing.id,
+                name=private_existing.name,
+                category=private_existing.category,
+                is_pantry_staple=private_existing.is_pantry_staple,
+                is_global=True,
+            )
+        target_household_id = None
+    else:
+        existing = private_existing or global_existing
+        if existing:
+            return IngredientResponse(
+                id=existing.id,
+                name=existing.name,
+                category=existing.category,
+                is_pantry_staple=existing.is_pantry_staple,
+                is_global=existing.household_id is None,
+            )
+        target_household_id = household.id
 
     item = Ingredient(
-        household_id=household.id,
+        household_id=target_household_id,
         name=body.name.strip(),
         normalized_name=norm,
+        category=category,
         is_pantry_staple=body.is_pantry_staple,
     )
     db.add(item)
@@ -96,6 +150,45 @@ async def create_ingredient(
     return IngredientResponse(
         id=item.id,
         name=item.name,
+        category=item.category,
+        is_pantry_staple=item.is_pantry_staple,
+        is_global=item.household_id is None,
+    )
+
+
+@router.patch("/ingredients/{ingredient_id}", response_model=IngredientResponse)
+async def update_ingredient(
+    ingredient_id: str,
+    body: IngredientUpdate,
+    household: Household = Depends(get_current_household),
+    db: AsyncSession = Depends(get_db),
+) -> IngredientResponse:
+    item = await db.get(Ingredient, ingredient_id)
+    if not item or item.household_id != household.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Eigene Zutat nicht gefunden (globale Zutaten können hier nicht geändert werden)",
+        )
+    if body.name is not None:
+        item.name = body.name.strip()
+        item.normalized_name = normalize_name(item.name)
+    if body.category is not None:
+        cat = body.category.strip()
+        if cat not in VALID_INGREDIENT_CATEGORIES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Ungültige Zutaten-Kategorie: {cat}",
+            )
+        item.category = cat
+    if body.is_pantry_staple is not None:
+        item.is_pantry_staple = body.is_pantry_staple
+
+    await db.commit()
+    await db.refresh(item)
+    return IngredientResponse(
+        id=item.id,
+        name=item.name,
+        category=item.category,
         is_pantry_staple=item.is_pantry_staple,
         is_global=False,
     )

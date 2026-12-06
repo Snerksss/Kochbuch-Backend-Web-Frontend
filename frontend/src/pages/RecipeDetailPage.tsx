@@ -40,6 +40,8 @@ import {
   formatDateTime,
   formatDuration,
   getImageUrl,
+  getIngredientCategoryLabel,
+  groupAndSortIngredients,
   groupByGroupName,
 } from "../utils/format";
 
@@ -199,7 +201,7 @@ export function RecipeDetailPage() {
   };
 
   const activeStep = recipe.steps[cookStepIdx];
-  const ingredientGroups = groupByGroupName(recipe.ingredients);
+  const ingredientGroups = groupAndSortIngredients(recipe.ingredients);
   const stepGroups = groupByGroupName(recipe.steps);
   const hasStepGroups = stepGroups.some((g) => g.groupName !== null);
 
@@ -478,6 +480,9 @@ export function RecipeDetailPage() {
                               {ri.note && (
                                 <span className="ml-1.5 text-xs text-stone-500">({ri.note})</span>
                               )}
+                              <span className="block text-[11px] text-stone-400">
+                                {getIngredientCategoryLabel(ri.category)}
+                              </span>
                             </div>
 
                             {isEditing ? (

@@ -446,7 +446,8 @@ In den bestehenden DTOs ergänzen:
   - Bei Zutat-Eingabe optionales `OutlinedTextField` „Gruppe / Komponente“ (mit Vorschlägen aus bereits genutzten Gruppen im selben Rezept).
   - Im Schritt-Editor ebenfalls optionales Feld „Schritt-Gruppe“ (kombiniert Vorschläge aus Zutaten- & Schrittgruppen).
 - **Rezept-Detail & Shared-View:**
-  - Zutaten & Schritte mit derselben `groupByGroupName`-Logik wie im Web (Reihenfolge des ersten Auftretens beibehalten) rendern und bei `groupName != null` eine orange Section-Überschrift anzeigen.
+  - **Zutaten (`groupAndSortIngredients`):** Alle Zutaten mit demselben `groupName` (getrimmt, case-insensitiv) in **eine** gemeinsame Gruppe zusammenführen (Reihenfolge des ersten Auftretens beibehalten). Zutaten ohne `groupName` (`null`/leer) werden gesammelt in **eine** Gruppe am Ende verschoben (Titel `"Weitere Zutaten"`, sofern benannte Gruppen existieren; sonst ohne Überschrift). Innerhalb jeder Gruppe nach `(categorySortOrder, ingredientName A–Z)` sortieren und optional die Kategorie als Sub-Label anzeigen.
+  - **Schritte (`groupByGroupName`):** Chronologische Reihenfolge (`stepNumber`) beibehalten und bei `groupName != null` die entsprechende Section-Überschrift anzeigen.
 - **Koch-Modus:**
   - Oben neben „Schritt X von Y“ einen dezenten Chip mit `activeStep.groupName` anzeigen, sofern gesetzt.
 

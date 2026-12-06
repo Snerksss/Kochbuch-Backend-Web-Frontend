@@ -26,7 +26,9 @@ import {
   formatAmount,
   formatDateTime,
   formatDuration,
+  getIngredientCategoryLabel,
   getSharedImageUrl,
+  groupAndSortIngredients,
   groupByGroupName,
 } from "../utils/format";
 
@@ -145,7 +147,7 @@ export function SharedRecipePage() {
               setEditingIngId(null);
             };
 
-            const ingredientGroups = groupByGroupName(recipe.ingredients);
+            const ingredientGroups = groupAndSortIngredients(recipe.ingredients);
             const stepGroups = groupByGroupName(recipe.steps);
             const hasStepGroups = stepGroups.some((g) => g.groupName !== null);
             const activeStep = recipe.steps[cookStepIdx];
@@ -327,6 +329,9 @@ export function SharedRecipePage() {
                                           ({ri.note})
                                         </span>
                                       )}
+                                      <span className="block text-[11px] text-stone-400">
+                                        {getIngredientCategoryLabel(ri.category)}
+                                      </span>
                                     </div>
                                     {isEditing ? (
                                       <div className="flex items-center gap-1.5 shrink-0">

@@ -57,6 +57,7 @@ def _make_ingredient(
     sort_order: int = 0,
     note: str | None = None,
     group_name: str | None = None,
+    category: str = "other",
 ):
     return SimpleNamespace(
         amount=amount,
@@ -64,7 +65,7 @@ def _make_ingredient(
         note=note,
         group_name=group_name,
         sort_order=sort_order,
-        ingredient=SimpleNamespace(name=name),
+        ingredient=SimpleNamespace(name=name, category=category),
     )
 
 
@@ -360,3 +361,24 @@ def test_grouped_ingredients_and_steps_pdf() -> None:
     assert "DEN TEIG" in corpus
     assert "DIE GLASUR" in corpus
     assert "BACKEN & GLASUR" in corpus
+
+
+def test_interleaved_ingredient_groups_merged_and_sorted_pdf() -> None:
+    ings = [
+        _make_ingredient("Eier", 2, "Stück", 0, group_name="Für den Teig", category="dairy_eggs"),
+        _make_ingredient("Zucker", 130, "g", 1, group_name=None, category="flour_baking"),
+        _make_ingredient("Rapsöl", 100, "g", 2, group_name="Für den Teig", category="oils_sauces"),
+        _make_ingredient("Zimt", 1.5, "TL", 3, group_name=None, category="spices_herbs"),
+        _make_ingredient("Äpfel", 2, "Stück", 4, group_name="Für den Teig", category="produce"),
+        _make_ingredient("Weizenmehl Type 405", 250, "g", 5, group_name="Für den Teig", category="flour_baking"),
+    ]
+    recipe = _make_recipe(
+        title="Apfel-Zimt-Muffins",
+        ingredients=ings,
+        steps=[_make_step(1, "Backen", "Alles backen.")],
+    )
+    pdf_bytes = build_cookbook_pdf("MergeKüche", [recipe], {})
+    assert pdf_bytes.startswith(b"%PDF-")
+    corpus = _extract_pdf_text_corpus(pdf_bytes).upper()
+    assert corpus.count("DEN TEIG") == 1
+    assert corpus.count("WEITERE ZUTATEN") == 1

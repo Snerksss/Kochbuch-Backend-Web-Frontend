@@ -27,6 +27,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from app.db.ingredients_seed import CATEGORY_ORDER
 from app.models.recipe import Recipe
 
 # ==================== EDITORIAL PALETTE ==================== #
@@ -1459,12 +1460,49 @@ def _build_toc_story(
 # ==================== RECIPE STORY BUILDER ==================== #
 
 
+def _group_and_sort_ingredients(ingredients: list[Any]) -> list[tuple[str | None, list[Any]]]:
+    """
+    Merge non-consecutive ingredients with the same group_name, place ungrouped
+    items in a single trailing bucket ('Weitere Zutaten' when mixed with named
+    groups), and sort inside every bucket by category order then name A-Z.
+    """
+    named_buckets: dict[str, tuple[str, list[Any]]] = {}
+    ungrouped: list[Any] = []
+
+    for ri in sorted(ingredients, key=lambda x: x.sort_order):
+        raw_group = (getattr(ri, "group_name", None) or "").strip()
+        if not raw_group:
+            ungrouped.append(ri)
+            continue
+        norm_key = raw_group.lower()
+        if norm_key in named_buckets:
+            named_buckets[norm_key][1].append(ri)
+        else:
+            named_buckets[norm_key] = (raw_group, [ri])
+
+    def _sort_key(ri: Any) -> tuple[int, str]:
+        cat = getattr(ri.ingredient, "category", "other") or "other"
+        return (CATEGORY_ORDER.get(cat, 999), (ri.ingredient.name or "").lower())
+
+    result: list[tuple[str | None, list[Any]]] = []
+    for display_name, bucket in named_buckets.values():
+        result.append((display_name, sorted(bucket, key=_sort_key)))
+
+    if ungrouped:
+        label = "Weitere Zutaten" if named_buckets else None
+        result.append((label, sorted(ungrouped, key=_sort_key)))
+
+    return result
+
+
 def _build_ingredients_card(
     recipe: Recipe,
     usable_width: float,
     styles: dict[str, ParagraphStyle],
 ) -> list[Flowable]:
-    sorted_ings = sorted(recipe.ingredients, key=lambda x: x.sort_order)
+    grouped_ings = _group_and_sort_ingredients(recipe.ingredients)
+    sorted_ings = [ri for _, bucket in grouped_ings for ri in bucket]
+    has_groups = any(gname is not None for gname, _ in grouped_ings)
     equip_names = [link.equipment.name for link in recipe.equipment_links]
     prep_t = getattr(recipe, "prep_time_minutes", None)
     cook_t = getattr(recipe, "cook_time_minutes", None)
@@ -1484,23 +1522,20 @@ def _build_ingredients_card(
             Paragraph(f"{escape(ri.ingredient.name)}{note_html}", styles["ing_name"]),
         ]
 
-    def _build_ing_table(ings_subset: list[Any], amt_col_w: float, name_col_w: float) -> Table:
+    def _build_ing_table(
+        buckets: list[tuple[str | None, list[Any]]], amt_col_w: float, name_col_w: float
+    ) -> Table:
         rows: list[list[Any]] = []
         extra_cmds: list[Any] = []
-        has_groups = any(getattr(ri, "group_name", None) for ri in ings_subset)
-        last_group: str | None = "__unset__"
-        for ri in ings_subset:
-            gname = (getattr(ri, "group_name", None) or "").strip() or None
-            if has_groups and gname != last_group and gname is not None:
+        for gname, bucket in buckets:
+            if gname is not None:
                 row_idx = len(rows)
                 rows.append([Paragraph(escape(gname.upper()), styles["card_sub_eyebrow"]), ""])
                 extra_cmds.append(("SPAN", (0, row_idx), (1, row_idx)))
                 extra_cmds.append(("TOPPADDING", (0, row_idx), (1, row_idx), 6 if row_idx > 0 else 2))
                 extra_cmds.append(("BOTTOMPADDING", (0, row_idx), (1, row_idx), 2))
-                last_group = gname
-            elif has_groups and gname is None and last_group not in ("__unset__", None):
-                last_group = None
-            rows.append(_ing_row(ri, amt_col_w, name_col_w))
+            for ri in bucket:
+                rows.append(_ing_row(ri, amt_col_w, name_col_w))
 
         tbl = Table(rows, colWidths=[amt_col_w, name_col_w])
         base_cmds: list[Any] = [
@@ -1522,7 +1557,7 @@ def _build_ingredients_card(
         # Left inner table: Zutaten
         if sorted_ings:
             amt_w = 2.85 * cm
-            left_tbl = _build_ing_table(sorted_ings, amt_w, left_w - 24 - amt_w)
+            left_tbl = _build_ing_table(grouped_ings, amt_w, left_w - 24 - amt_w)
         else:
             left_tbl = Paragraph("Keine Zutaten hinterlegt.", styles["muted_italic"])
 
@@ -1576,8 +1611,8 @@ def _build_ingredients_card(
         )
         return [card]
 
-    # No side panel: compact 2-column ingredients card when >= 6 items, else 1-column
-    if len(sorted_ings) >= 6:
+    # No side panel: compact 2-column ingredients card when >= 6 items and ungrouped
+    if len(sorted_ings) >= 6 and not has_groups:
         mid = math.ceil(len(sorted_ings) / 2)
         left_ings = sorted_ings[:mid]
         right_ings = sorted_ings[mid:]
@@ -1585,8 +1620,8 @@ def _build_ingredients_card(
         amt_w = 2.6 * cm
         name_w = col_w - 24 - amt_w
 
-        left_tbl = _build_ing_table(left_ings, amt_w, name_w)
-        right_tbl = _build_ing_table(right_ings, amt_w, name_w)
+        left_tbl = _build_ing_table([(None, left_ings)], amt_w, name_w)
+        right_tbl = _build_ing_table([(None, right_ings)], amt_w, name_w)
         card = Table(
             [
                 [Paragraph("Zutaten", styles["card_heading"]), ""],
@@ -1617,22 +1652,17 @@ def _build_ingredients_card(
         )
         return [card]
 
-    # Single-column ingredient card (< 6 items)
+    # Single-column ingredient card (< 6 items or grouped)
     amt_w = 3.2 * cm
     ing_rows: list[list[Any]] = [[Paragraph("Zutaten", styles["card_heading"]), ""]]
     single_extra_cmds: list[Any] = []
-    has_groups_single = any(getattr(ri, "group_name", None) for ri in sorted_ings)
-    last_group_single: str | None = "__unset__"
-    for ri in sorted_ings:
-        gname = (getattr(ri, "group_name", None) or "").strip() or None
-        if has_groups_single and gname != last_group_single and gname is not None:
+    for gname, bucket in grouped_ings:
+        if gname is not None:
             r_idx = len(ing_rows)
             ing_rows.append([Paragraph(escape(gname.upper()), styles["card_sub_eyebrow"]), ""])
             single_extra_cmds.append(("SPAN", (0, r_idx), (1, r_idx)))
-            last_group_single = gname
-        elif has_groups_single and gname is None and last_group_single not in ("__unset__", None):
-            last_group_single = None
-        ing_rows.append(_ing_row(ri, amt_w, usable_width - 24 - amt_w))
+        for ri in bucket:
+            ing_rows.append(_ing_row(ri, amt_w, usable_width - 24 - amt_w))
 
     card = Table(ing_rows, colWidths=[amt_w, usable_width - amt_w], repeatRows=1)
     card.setStyle(

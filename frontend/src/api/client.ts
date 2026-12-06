@@ -1,4 +1,5 @@
 import type {
+  CookbookImportResult,
   Equipment,
   Household,
   HouseholdMember,
@@ -423,16 +424,22 @@ export const api = {
     return { blob, filename };
   },
 
-  importCookbookZip: (file: File) => {
+  importCookbookZip: (
+    file: File,
+    options?: { only_indices?: number[]; allow_duplicates?: boolean }
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
-    return request<{
-      imported_recipes: number;
-      imported_images: number;
-      created_ingredients: number;
-      created_labels: number;
-      created_equipment: number;
-    }>("/cookbook/import/zip", { method: "POST", body: fd });
+    const sp = new URLSearchParams();
+    options?.only_indices?.forEach((idx) => sp.append("only_indices", String(idx)));
+    if (options?.allow_duplicates) {
+      sp.set("allow_duplicates", "true");
+    }
+    const qs = sp.toString();
+    return request<CookbookImportResult>(`/cookbook/import/zip${qs ? `?${qs}` : ""}`, {
+      method: "POST",
+      body: fd,
+    });
   },
 
   fetchAgentGuide: async (includeCatalog = true): Promise<{ text: string; filename: string }> => {

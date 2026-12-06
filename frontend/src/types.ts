@@ -301,3 +301,31 @@ export interface ShoppingListFromRecipeResponse {
   skipped_pantry_count: number;
   items: ShoppingListItem[];
 }
+
+export interface ImportedRecipeOutcome {
+  index: number;
+  recipe_id: string;
+  title: string;
+  status: RecipeStatus;
+}
+
+export interface SkippedDuplicateRecipeOutcome {
+  index: number;
+  title: string;
+  status: RecipeStatus;
+  existing_recipe_id: string;
+  existing_recipe_title: string;
+  ingredient_count: number;
+  step_count: number;
+}
+
+export interface CookbookImportResult {
+  imported_recipes: number;
+  skipped_duplicates_count: number;
+  imported_images: number;
+  created_ingredients: number;
+  created_labels: number;
+  created_equipment: number;
+  added_recipes: ImportedRecipeOutcome[];
+  skipped_duplicates: SkippedDuplicateRecipeOutcome[];
+}

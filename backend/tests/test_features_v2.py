@@ -205,7 +205,19 @@ async def test_recipe_groups_notes_cooking_log_and_zip_roundtrip(client: AsyncCl
         headers=h_owner,
     )
     assert imp.status_code == 201
-    assert imp.json()["imported_recipes"] == 1
+    # Re-importing identical recipe into same household is skipped as a 1:1 duplicate
+    assert imp.json()["imported_recipes"] == 0
+    assert imp.json()["skipped_duplicates_count"] == 1
+    assert imp.json()["skipped_duplicates"][0]["existing_recipe_id"] == recipe["id"]
+
+    # Force-import with allow_duplicates=true creates a copy
+    imp_forced = await client.post(
+        "/api/v1/cookbook/import/zip?allow_duplicates=true",
+        files={"file": ("backup.zip", z_resp.content, "application/zip")},
+        headers=h_owner,
+    )
+    assert imp_forced.status_code == 201
+    assert imp_forced.json()["imported_recipes"] == 1
 
 
 @pytest.mark.asyncio
@@ -515,3 +527,194 @@ async def test_agent_guide_endpoint_and_detailed_zip_validation_error(client: As
     )
     assert bad.status_code == 400
     assert "greater than 0" in bad.json()["detail"]
+
+
+def _build_test_zip(recipes: list[dict], images: dict[str, bytes] | None = None) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "format_version": 1,
+                    "exported_at": "2026-12-06T20:00:00Z",
+                    "household_name": "BulkTest",
+                    "recipes": recipes,
+                }
+            ),
+        )
+        for path, data in (images or {}).items():
+            zf.writestr(path, data)
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_bulk_zip_import_duplicate_detection_ignoring_images_and_selective_force_import(
+    client: AsyncClient,
+) -> None:
+    u = await _register_user(client, "bulkdup@example.com", "BulkDup")
+    h = {"Authorization": f"Bearer {u['access_token']}"}
+
+    recipe_a = {
+        "title": "Schnelle Tomatensuppe",
+        "description": "Cremig und warm",
+        "status": "published",
+        "cover_image_file": "images/suppe_v1.png",
+        "yield_type": "servings",
+        "yield_value": 4,
+        "yield_unit": "Personen",
+        "difficulty": "easy",
+        "time_mode": "auto",
+        "labels": [{"name": "Schnell", "color": "#0ea5e9"}],
+        "equipment": ["Topf", "Pürierstab"],
+        "ingredients": [
+            {
+                "ref": "i1",
+                "ingredient_name": "Tomaten",
+                "category": "produce",
+                "amount": 600,
+                "unit": "g",
+                "group_name": "Basis",
+                "sort_order": 0,
+            }
+        ],
+        "steps": [
+            {
+                "step_number": 1,
+                "group_name": "Kochen",
+                "title": "Kochen & pürieren",
+                "instruction": "{{ZUTAT1}} 15 Minuten köcheln.",
+                "duration_minutes": 15,
+                "duration_type": "active",
+                "step_ingredients": [
+                    {
+                        "recipe_ingredient_ref": "i1",
+                        "allocation_mode": "percent",
+                        "allocation_value": 100,
+                        "placeholder_key": "ZUTAT1",
+                    }
+                ],
+                "image_files": ["images/step_v1.png"],
+            }
+        ],
+    }
+
+    recipe_b = {
+        "title": "Ofengemüse",
+        "description": "Knackig aus dem Ofen",
+        "status": "draft",
+        "cover_image_file": None,
+        "yield_type": "servings",
+        "yield_value": 2,
+        "yield_unit": "Personen",
+        "difficulty": "easy",
+        "time_mode": "manual",
+        "total_time_minutes": 30,
+        "labels": [],
+        "equipment": ["Backofen"],
+        "ingredients": [
+            {
+                "ref": "g1",
+                "ingredient_name": "Zucchini",
+                "category": "produce",
+                "amount": 2,
+                "unit": "Stück",
+                "sort_order": 0,
+            }
+        ],
+        "steps": [],
+    }
+
+    zip1 = _build_test_zip(
+        [recipe_a, recipe_b],
+        {
+            "images/suppe_v1.png": _make_png_bytes(400, 300),
+            "images/step_v1.png": _make_png_bytes(300, 300),
+        },
+    )
+
+    # 1. Initial import -> both added
+    res1 = await client.post(
+        "/api/v1/cookbook/import/zip",
+        files={"file": ("import1.zip", zip1, "application/zip")},
+        headers=h,
+    )
+    assert res1.status_code == 201, res1.text
+    d1 = res1.json()
+    assert d1["imported_recipes"] == 2
+    assert d1["skipped_duplicates_count"] == 0
+    assert d1["imported_images"] == 2
+    assert len(d1["added_recipes"]) == 2
+    assert d1["skipped_duplicates"] == []
+
+    # 2. Re-import exact same ZIP -> both skipped, 0 images uploaded
+    res2 = await client.post(
+        "/api/v1/cookbook/import/zip",
+        files={"file": ("import1.zip", zip1, "application/zip")},
+        headers=h,
+    )
+    assert res2.status_code == 201
+    d2 = res2.json()
+    assert d2["imported_recipes"] == 0
+    assert d2["skipped_duplicates_count"] == 2
+    assert d2["imported_images"] == 0
+    assert d2["added_recipes"] == []
+    assert [s["index"] for s in d2["skipped_duplicates"]] == [0, 1]
+
+    # 3. Change ONLY images on recipe_a (different filename + no step image) -> still 1:1 duplicate!
+    recipe_a_diff_img = {
+        **recipe_a,
+        "cover_image_file": "images/different_cover.png",
+        "steps": [{**recipe_a["steps"][0], "image_files": []}],
+    }
+    # Add a brand-new recipe_c in the same ZIP
+    recipe_c = {**recipe_b, "title": "Neues Ofengemüse Spezial"}
+    zip2 = _build_test_zip(
+        [recipe_a_diff_img, recipe_c],
+        {"images/different_cover.png": _make_png_bytes(500, 500)},
+    )
+    res3 = await client.post(
+        "/api/v1/cookbook/import/zip",
+        files={"file": ("import2.zip", zip2, "application/zip")},
+        headers=h,
+    )
+    assert res3.status_code == 201
+    d3 = res3.json()
+    assert d3["imported_recipes"] == 1
+    assert d3["added_recipes"][0]["title"] == "Neues Ofengemüse Spezial"
+    assert d3["skipped_duplicates_count"] == 1
+    assert d3["skipped_duplicates"][0]["title"] == "Schnelle Tomatensuppe"
+    assert d3["imported_images"] == 0
+
+    # 4. Change content (e.g. ingredient amount 600 -> 700) -> NOT a duplicate, imported!
+    recipe_a_modified = {
+        **recipe_a,
+        "cover_image_file": None,
+        "ingredients": [{**recipe_a["ingredients"][0], "amount": 700}],
+        "steps": [{**recipe_a["steps"][0], "image_files": []}],
+    }
+    zip3 = _build_test_zip([recipe_a_modified])
+    res4 = await client.post(
+        "/api/v1/cookbook/import/zip",
+        files={"file": ("import3.zip", zip3, "application/zip")},
+        headers=h,
+    )
+    assert res4.status_code == 201
+    assert res4.json()["imported_recipes"] == 1
+    assert res4.json()["skipped_duplicates_count"] == 0
+
+    # 5. Selective force-import ONLY index 0 of zip1 -> imports 1 recipe + its 2 images
+    res5 = await client.post(
+        "/api/v1/cookbook/import/zip?only_indices=0&allow_duplicates=true",
+        files={"file": ("import1.zip", zip1, "application/zip")},
+        headers=h,
+    )
+    assert res5.status_code == 201
+    d5 = res5.json()
+    assert d5["imported_recipes"] == 1
+    assert d5["imported_images"] == 2
+    assert d5["added_recipes"][0]["title"] == "Schnelle Tomatensuppe"
+    assert d5["skipped_duplicates"] == []
+
+    all_recipes = (await client.get("/api/v1/recipes?status=all", headers=h)).json()
+    assert len(all_recipes) == 5

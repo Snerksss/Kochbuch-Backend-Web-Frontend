@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import posixpath
 import re
@@ -6,7 +7,7 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from io import BytesIO
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field, ValidationError
@@ -117,12 +118,208 @@ class CookbookManifest(BaseModel):
     recipes: list[ExportRecipe] = Field(default_factory=list)
 
 
+class ImportedRecipeOutcome(BaseModel):
+    index: int
+    recipe_id: str
+    title: str
+    status: Literal["draft", "published"]
+
+
+class SkippedDuplicateRecipeOutcome(BaseModel):
+    index: int
+    title: str
+    status: Literal["draft", "published"]
+    existing_recipe_id: str
+    existing_recipe_title: str
+    ingredient_count: int
+    step_count: int
+
+
 class ImportResultResponse(BaseModel):
     imported_recipes: int
+    skipped_duplicates_count: int = 0
     imported_images: int
     created_ingredients: int
     created_labels: int
     created_equipment: int
+    added_recipes: list[ImportedRecipeOutcome] = Field(default_factory=list)
+    skipped_duplicates: list[SkippedDuplicateRecipeOutcome] = Field(default_factory=list)
+
+
+def _canonical_recipe_fingerprint(
+    *,
+    title: str,
+    description: str | None,
+    status_val: str,
+    yield_type: str,
+    yield_value: float,
+    yield_unit: str,
+    difficulty: str,
+    time_mode: str,
+    prep_time_minutes: int | None,
+    cook_time_minutes: int | None,
+    total_time_minutes: int | None,
+    label_names: list[str],
+    equipment_names: list[str],
+    ingredients: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+) -> str:
+    """
+    Build a deterministic SHA-256 fingerprint of a recipe's 1:1 content
+    (explicitly ignoring cover/step images, DB IDs, timestamps, ratings, and notes).
+    """
+    if time_mode == "auto":
+        step_times = [s["duration_minutes"] for s in steps if s["duration_minutes"] is not None]
+        effective_total = sum(step_times) if step_times else 0
+    elif total_time_minutes is not None:
+        effective_total = total_time_minutes
+    else:
+        parts = [t for t in (prep_time_minutes, cook_time_minutes) if t is not None]
+        effective_total = sum(parts) if parts else None
+
+    payload = {
+        "title": title.strip(),
+        "description": (description or "").strip(),
+        "status": status_val,
+        "yield_type": yield_type,
+        "yield_value": round(float(yield_value), 4),
+        "yield_unit": yield_unit.strip(),
+        "difficulty": difficulty,
+        "time_mode": time_mode,
+        "prep_time_minutes": prep_time_minutes,
+        "cook_time_minutes": cook_time_minutes,
+        "total_time_minutes": effective_total,
+        "labels": sorted({normalize_name(n) for n in label_names if n and n.strip()}),
+        "equipment": sorted({normalize_name(n) for n in equipment_names if n and n.strip()}),
+        "ingredients": ingredients,
+        "steps": sorted(steps, key=lambda s: s["step_number"]),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _fingerprint_existing_recipe(recipe: Recipe) -> str:
+    sorted_ings = sorted(enumerate(recipe.ingredients), key=lambda pair: (pair[1].sort_order, pair[0]))
+    id_to_pos: dict[str, int] = {}
+    ing_items: list[dict[str, Any]] = []
+    for pos, (_, ri) in enumerate(sorted_ings):
+        id_to_pos[ri.id] = pos
+        ing_items.append(
+            {
+                "name": normalize_name(ri.ingredient.name),
+                "amount": round(float(ri.amount), 4),
+                "unit": ri.unit.strip(),
+                "note": (ri.note or "").strip(),
+                "group_name": (ri.group_name or "").strip(),
+            }
+        )
+
+    step_items: list[dict[str, Any]] = []
+    for st in sorted(recipe.steps, key=lambda s: s.step_number):
+        si_items = sorted(
+            [
+                {
+                    "ing_pos": id_to_pos[si.recipe_ingredient_id],
+                    "allocation_mode": si.allocation_mode,
+                    "allocation_value": round(float(si.allocation_value), 4),
+                    "placeholder_key": si.placeholder_key,
+                }
+                for si in st.step_ingredients
+                if si.recipe_ingredient_id in id_to_pos
+            ],
+            key=lambda x: (x["placeholder_key"], x["ing_pos"]),
+        )
+        step_items.append(
+            {
+                "step_number": st.step_number,
+                "group_name": (st.group_name or "").strip(),
+                "title": (st.title or "").strip(),
+                "instruction": (st.instruction or "").replace("\r\n", "\n"),
+                "duration_minutes": st.duration_minutes,
+                "duration_type": st.duration_type,
+                "step_ingredients": si_items,
+            }
+        )
+
+    return _canonical_recipe_fingerprint(
+        title=recipe.title,
+        description=recipe.description,
+        status_val=recipe.status,
+        yield_type=recipe.yield_type,
+        yield_value=recipe.yield_value,
+        yield_unit=recipe.yield_unit,
+        difficulty=recipe.difficulty,
+        time_mode=recipe.time_mode,
+        prep_time_minutes=recipe.prep_time_minutes,
+        cook_time_minutes=recipe.cook_time_minutes,
+        total_time_minutes=recipe.total_time_minutes,
+        label_names=[link.label.name for link in recipe.label_links],
+        equipment_names=[link.equipment.name for link in recipe.equipment_links],
+        ingredients=ing_items,
+        steps=step_items,
+    )
+
+
+def _fingerprint_export_recipe(r_in: ExportRecipe) -> str:
+    sorted_ings = sorted(enumerate(r_in.ingredients), key=lambda pair: (pair[1].sort_order, pair[0]))
+    ref_to_pos: dict[str, int] = {}
+    ing_items: list[dict[str, Any]] = []
+    for pos, (_, ri_in) in enumerate(sorted_ings):
+        ref_to_pos[ri_in.ref] = pos
+        ing_items.append(
+            {
+                "name": normalize_name(ri_in.ingredient_name),
+                "amount": round(float(ri_in.amount), 4),
+                "unit": ri_in.unit.strip(),
+                "note": (ri_in.note or "").strip(),
+                "group_name": (ri_in.group_name or "").strip(),
+            }
+        )
+
+    step_items: list[dict[str, Any]] = []
+    for st_in in sorted(r_in.steps, key=lambda s: s.step_number):
+        si_items = sorted(
+            [
+                {
+                    "ing_pos": ref_to_pos[si_in.recipe_ingredient_ref],
+                    "allocation_mode": si_in.allocation_mode,
+                    "allocation_value": round(float(si_in.allocation_value), 4),
+                    "placeholder_key": si_in.placeholder_key,
+                }
+                for si_in in st_in.step_ingredients
+                if si_in.recipe_ingredient_ref in ref_to_pos
+            ],
+            key=lambda x: (x["placeholder_key"], x["ing_pos"]),
+        )
+        step_items.append(
+            {
+                "step_number": st_in.step_number,
+                "group_name": (st_in.group_name or "").strip(),
+                "title": (st_in.title or "").strip(),
+                "instruction": (st_in.instruction or "").replace("\r\n", "\n"),
+                "duration_minutes": st_in.duration_minutes,
+                "duration_type": st_in.duration_type,
+                "step_ingredients": si_items,
+            }
+        )
+
+    return _canonical_recipe_fingerprint(
+        title=r_in.title,
+        description=r_in.description,
+        status_val=r_in.status,
+        yield_type=r_in.yield_type,
+        yield_value=r_in.yield_value,
+        yield_unit=r_in.yield_unit,
+        difficulty=r_in.difficulty,
+        time_mode=r_in.time_mode,
+        prep_time_minutes=r_in.prep_time_minutes,
+        cook_time_minutes=r_in.cook_time_minutes,
+        total_time_minutes=r_in.total_time_minutes,
+        label_names=[l.name for l in r_in.labels],
+        equipment_names=list(r_in.equipment),
+        ingredients=ing_items,
+        steps=step_items,
+    )
 
 
 def _safe_filename(name: str) -> str:
@@ -443,6 +640,8 @@ def _validate_and_extract_zip(raw_zip: bytes) -> tuple[CookbookManifest, dict[st
 @router.post("/import/zip", response_model=ImportResultResponse, status_code=status.HTTP_201_CREATED)
 async def import_cookbook_zip(
     file: UploadFile = File(...),
+    only_indices: list[int] | None = Query(default=None),
+    allow_duplicates: bool = Query(default=False),
     user: User = Depends(get_current_user),
     household: Household = Depends(get_current_household),
     db: AsyncSession = Depends(get_db),
@@ -458,6 +657,52 @@ async def import_cookbook_zip(
         )
 
     manifest, raw_images = await asyncio.to_thread(_validate_and_extract_zip, raw)
+
+    if only_indices is not None:
+        selected_index_set: set[int] = set()
+        for idx in only_indices:
+            if idx < 0 or idx >= len(manifest.recipes):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Ungültiger Rezept-Index im Import: {idx}",
+                )
+            selected_index_set.add(idx)
+        candidate_entries = [
+            (idx, manifest.recipes[idx]) for idx in sorted(selected_index_set)
+        ]
+    else:
+        candidate_entries = list(enumerate(manifest.recipes))
+
+    # Build 1:1 content fingerprint index of existing recipes (excluding images)
+    existing_recipes = await _load_household_recipes(db, household.id)
+    existing_by_fp: dict[str, tuple[str, str]] = {}
+    for existing_r in existing_recipes:
+        fp = _fingerprint_existing_recipe(existing_r)
+        if fp not in existing_by_fp:
+            existing_by_fp[fp] = (existing_r.id, existing_r.title)
+
+    to_import: list[tuple[int, ExportRecipe]] = []
+    skipped_duplicates: list[SkippedDuplicateRecipeOutcome] = []
+    for idx, r_in in candidate_entries:
+        fp = _fingerprint_export_recipe(r_in)
+        if not allow_duplicates and fp in existing_by_fp:
+            existing_id, existing_title = existing_by_fp[fp]
+            skipped_duplicates.append(
+                SkippedDuplicateRecipeOutcome(
+                    index=idx,
+                    title=r_in.title.strip(),
+                    status=r_in.status,
+                    existing_recipe_id=existing_id,
+                    existing_recipe_title=existing_title,
+                    ingredient_count=len(r_in.ingredients),
+                    step_count=len(r_in.steps),
+                )
+            )
+            continue
+
+        to_import.append((idx, r_in))
+        if fp not in existing_by_fp:
+            existing_by_fp[fp] = ("pending", r_in.title.strip())
 
     # Pre-load existing catalog maps for this household + global defaults
     ing_rows = (
@@ -487,9 +732,9 @@ async def import_cookbook_zip(
     ).scalars().all()
     eq_by_norm: dict[str, Equipment] = {e.normalized_name: e for e in eq_rows}
 
-    # Re-encode & store referenced images safely through Pillow (prevents image bombs / polyglots)
+    # Re-encode & store referenced images ONLY for recipes actually being imported
     referenced_images: set[str] = set()
-    for r_in in manifest.recipes:
+    for _, r_in in to_import:
         if r_in.cover_image_file:
             referenced_images.add(r_in.cover_image_file)
         for st_in in r_in.steps:
@@ -539,9 +784,12 @@ async def import_cookbook_zip(
     created_ings = 0
     created_lbls = 0
     created_eqs = 0
+    added_recipes: list[ImportedRecipeOutcome] = []
 
-    for r_in in manifest.recipes:
+    for r_idx, r_in in to_import:
+        recipe_id = str(uuid.uuid4())
         recipe = Recipe(
+            id=recipe_id,
             household_id=household.id,
             created_by=user.id,
             status=r_in.status,
@@ -669,15 +917,26 @@ async def import_cookbook_zip(
             recipe.total_time_minutes = _compute_total_time(recipe)
 
         db.add(recipe)
+        added_recipes.append(
+            ImportedRecipeOutcome(
+                index=r_idx,
+                recipe_id=recipe_id,
+                title=recipe.title,
+                status=r_in.status,
+            )
+        )
 
     await db.commit()
 
     return ImportResultResponse(
-        imported_recipes=len(manifest.recipes),
+        imported_recipes=len(added_recipes),
+        skipped_duplicates_count=len(skipped_duplicates),
         imported_images=imported_images,
         created_ingredients=created_ings,
         created_labels=created_lbls,
         created_equipment=created_eqs,
+        added_recipes=added_recipes,
+        skipped_duplicates=skipped_duplicates,
     )
 
 

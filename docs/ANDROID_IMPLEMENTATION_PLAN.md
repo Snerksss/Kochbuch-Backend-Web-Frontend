@@ -253,10 +253,39 @@ Ermöglicht das nachträgliche Ändern von `name`, `category` oder `is_pantry_st
 
 ---
 
-### 2.7 Agent-Anleitung & ZIP-Import-Fehlermeldungen *(NEU/ERWEITERT)*
+### 2.7 Agent-Anleitung, Bulk-ZIP-Duplikaterkennung & Outcome *(NEU/ERWEITERT)*
 
 - **`GET /api/v1/cookbook/agent-guide.md?include_catalog=true&download=false`**: Liefert `text/markdown` mit der kompletten Bulk-Import-Spezifikation inkl. aktuellem Haushaltskatalog.
-- **`POST /api/v1/cookbook/import/zip`**: `ExportRecipeIngredient` unterstützt nun optional `category` und `group_name`; `ExportStep` unterstützt optional `group_name`. Fehlerdetails aus Pydantic werden nun konkret im `detail`-String zurückgegeben.
+- **`POST /api/v1/cookbook/import/zip`**:
+  - `ExportRecipeIngredient` unterstützt nun optional `category` und `group_name`; `ExportStep` unterstützt optional `group_name`. Fehlerdetails aus Pydantic werden konkret im `detail`-String zurückgegeben.
+  - **1:1-Inhaltsvergleich (ohne Bilder):** Das Backend prüft vor dem Import jedes Rezepts anhand eines kanonischen Inhalts-Fingerprints (Titel, Beschreibung, Status, Portionen, Schwierigkeit, Zeiten, Labels, Geräte, Zutaten, Schritte — ohne Bilder), ob es 1:1 bereits im Haushalt existiert.
+  - **Optionale Query-Parameter:** `only_indices` (z. B. `?only_indices=0&only_indices=2`) und `allow_duplicates=true` zum gezielten Nachimportieren übersprungener Duplikate.
+  - **Erweiterte Response (`ImportResultResponse`):**
+    ```json
+    {
+      "imported_recipes": 1,
+      "skipped_duplicates_count": 1,
+      "imported_images": 1,
+      "created_ingredients": 0,
+      "created_labels": 0,
+      "created_equipment": 0,
+      "added_recipes": [
+        { "index": 0, "recipe_id": "uuid", "title": "Neues Rezept", "status": "draft" }
+      ],
+      "skipped_duplicates": [
+        {
+          "index": 1,
+          "title": "Doppeltes Rezept",
+          "status": "published",
+          "existing_recipe_id": "uuid",
+          "existing_recipe_title": "Doppeltes Rezept",
+          "ingredient_count": 5,
+          "step_count": 3
+        }
+      ]
+    }
+    ```
+  - **Android-UI:** Nach dem ZIP-Import ein Outcome-Modal/Dialog anzeigen mit getrennten Sektionen für *„Neu hinzugefügt“* und *„Nicht hinzugefügt (1:1 bereits vorhanden)“* inkl. Button **„Trotzdem hinzufügen“** pro Duplikat (ruft denselben Endpoint mit `?only_indices=<index>&allow_duplicates=true` erneut auf).
 
 ---
 

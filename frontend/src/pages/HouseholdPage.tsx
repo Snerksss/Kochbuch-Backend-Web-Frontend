@@ -16,10 +16,11 @@ import {
   Users,
 } from "lucide-react";
 import { api } from "../api/client";
+import { BulkImportOutcomeModal } from "../components/BulkImportOutcomeModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Layout } from "../components/Layout";
 import { useAuth } from "../context/AuthContext";
-import type { TrashedHousehold } from "../types";
+import type { CookbookImportResult, TrashedHousehold } from "../types";
 import { formatDate, getImageUrl } from "../utils/format";
 
 export function HouseholdPage() {
@@ -35,6 +36,9 @@ export function HouseholdPage() {
   const [memberToRemove, setMemberToRemove] = useState<{ id: string; name: string } | null>(null);
   const [exportingType, setExportingType] = useState<"pdf" | "zip" | "agent" | null>(null);
   const [importingZip, setImportingZip] = useState(false);
+  const [importZipFile, setImportZipFile] = useState<File | null>(null);
+  const [importOutcome, setImportOutcome] = useState<CookbookImportResult | null>(null);
+  const [forcingIndices, setForcingIndices] = useState<number[]>([]);
   const [copiedAgentGuide, setCopiedAgentGuide] = useState(false);
   const [trashConfirmOpen, setTrashConfirmOpen] = useState(false);
   const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<TrashedHousehold | null>(null);
@@ -107,13 +111,59 @@ export function HouseholdPage() {
       const res = await api.importCookbookZip(file);
       queryClient.invalidateQueries({ queryKey: ["recipes"] });
       queryClient.invalidateQueries({ queryKey: ["catalog"] });
-      setFeedback(
-        `Import erfolgreich: ${res.imported_recipes} Rezepte, ${res.imported_images} Bilder, ${res.created_ingredients} neue Zutaten importiert!`
-      );
+      setImportZipFile(file);
+      setImportOutcome(res);
+      if (res.skipped_duplicates.length === 0) {
+        setFeedback(
+          `Import erfolgreich: ${res.imported_recipes} Rezepte, ${res.imported_images} Bilder, ${res.created_ingredients} neue Zutaten importiert!`
+        );
+      } else {
+        setFeedback(
+          `Import abgeschlossen: ${res.imported_recipes} neu hinzugefügt, ${res.skipped_duplicates.length} Duplikat(e) übersprungen.`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Bulk-Import fehlgeschlagen");
     } finally {
       setImportingZip(false);
+    }
+  };
+
+  const handleForceImportDuplicates = async (indices: number[]) => {
+    if (!importZipFile || indices.length === 0) return;
+    setForcingIndices(indices);
+    setError(null);
+    try {
+      const res = await api.importCookbookZip(importZipFile, {
+        only_indices: indices,
+        allow_duplicates: true,
+      });
+      queryClient.invalidateQueries({ queryKey: ["recipes"] });
+      queryClient.invalidateQueries({ queryKey: ["catalog"] });
+      const forcedSet = new Set(indices);
+      setImportOutcome((prev) =>
+        prev
+          ? {
+              ...prev,
+              imported_recipes: prev.imported_recipes + res.imported_recipes,
+              imported_images: prev.imported_images + res.imported_images,
+              created_ingredients: prev.created_ingredients + res.created_ingredients,
+              created_labels: prev.created_labels + res.created_labels,
+              created_equipment: prev.created_equipment + res.created_equipment,
+              added_recipes: [...prev.added_recipes, ...res.added_recipes],
+              skipped_duplicates: prev.skipped_duplicates.filter(
+                (d) => !forcedSet.has(d.index)
+              ),
+              skipped_duplicates_count: prev.skipped_duplicates.filter(
+                (d) => !forcedSet.has(d.index)
+              ).length,
+            }
+          : res
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Nachimport fehlgeschlagen");
+    } finally {
+      setForcingIndices([]);
     }
   };
 
@@ -578,6 +628,18 @@ export function HouseholdPage() {
           permanentDeleteTarget && permanentDeleteMutation.mutate(permanentDeleteTarget.id)
         }
         onCancel={() => setPermanentDeleteTarget(null)}
+      />
+
+      <BulkImportOutcomeModal
+        open={Boolean(importOutcome)}
+        fileName={importZipFile?.name ?? "import.zip"}
+        result={importOutcome}
+        forcingIndices={forcingIndices}
+        onForceImport={handleForceImportDuplicates}
+        onClose={() => {
+          setImportOutcome(null);
+          setImportZipFile(null);
+        }}
       />
     </Layout>
   );

@@ -61,9 +61,16 @@ Ermöglicht das nachträgliche Ändern von `name`, `category` oder `is_pantry_st
 
 ---
 
-### 2.2 Rezepte (Gruppen & Koch-Statistik)
+### 2.2 Rezepte (Gruppen, Koch-Statistik, A–Z-Sortierung & Pagination)
 
 #### `GET /api/v1/recipes` & `GET /api/v1/recipes/{recipe_id}` *(ERWEITERT)*
+- **Standard-Sortierung & Pagination (`GET /api/v1/recipes`, abwärtskompatibel):**
+  - Rezepte werden ohne Suchbegriff standardmäßig **alphabetisch nach Titel (A–Z, case-insensitiv)** sortiert (bei Suchbegriff `q` weiterhin nach Fuzzy-Score, bei Gleichstand A–Z).
+  - **Neue optionale Query-Parameter:**
+    - `limit`: `1..200` (Default `50` — Legacy-Clients ohne Parameter erhalten automatisch maximal 50 Einträge als gewohntes JSON-Array).
+    - `offset`: `>= 0` (Default `0`).
+  - **Neue Response-Header:** `X-Total-Count`, `X-Limit`, `X-Offset`, `X-Has-More` (`"true"` / `"false"`).
+  - **Android-UI:** In der Übersichts-Liste konfigurierbare Seitengröße (`12` / `24` / `50` / `100`) + *„Mehr laden“* am Listenende über `X-Has-More` / `offset += limit` anbinden.
 - `RecipeSummaryResponse` und `RecipeDetailResponse` enthalten neu:
   - `"last_cooked_at": "2026-12-06T18:30:00Z" | null`
   - `"cook_count": 3`
@@ -258,7 +265,7 @@ Ermöglicht das nachträgliche Ändern von `name`, `category` oder `is_pantry_st
 - **`GET /api/v1/cookbook/agent-guide.md?include_catalog=true&download=false`**: Liefert `text/markdown` mit der kompletten Bulk-Import-Spezifikation inkl. aktuellem Haushaltskatalog.
 - **`POST /api/v1/cookbook/import/zip`**:
   - `ExportRecipeIngredient` unterstützt nun optional `category` und `group_name`; `ExportStep` unterstützt optional `group_name`. Fehlerdetails aus Pydantic werden konkret im `detail`-String zurückgegeben.
-  - **1:1-Inhaltsvergleich (ohne Bilder):** Das Backend prüft vor dem Import jedes Rezepts anhand eines kanonischen Inhalts-Fingerprints (Titel, Beschreibung, Status, Portionen, Schwierigkeit, Zeiten, Labels, Geräte, Zutaten, Schritte — ohne Bilder), ob es 1:1 bereits im Haushalt existiert.
+  - **1:1-Inhaltsvergleich (ohne Bilder & Status):** Das Backend prüft vor dem Import jedes Rezepts anhand eines kanonischen Inhalts-Fingerprints (Titel, Beschreibung, Portionen, Schwierigkeit, Zeiten, Labels, Geräte, Zutaten, Schritte — ohne Bilder & ohne Draft-/Veröffentlicht-Status), ob es 1:1 bereits im Haushalt existiert.
   - **Optionale Query-Parameter:** `only_indices` (z. B. `?only_indices=0&only_indices=2`) und `allow_duplicates=true` zum gezielten Nachimportieren übersprungener Duplikate.
   - **Erweiterte Response (`ImportResultResponse`):**
     ```json

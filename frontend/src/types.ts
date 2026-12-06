@@ -329,3 +329,11 @@ export interface CookbookImportResult {
   added_recipes: ImportedRecipeOutcome[];
   skipped_duplicates: SkippedDuplicateRecipeOutcome[];
 }
+
+export interface PaginatedRecipesResult {
+  items: RecipeSummary[];
+  totalCount: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+}

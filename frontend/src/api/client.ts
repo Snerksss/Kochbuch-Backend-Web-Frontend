@@ -8,6 +8,7 @@ import type {
   IngredientFilterMode,
   InviteResponse,
   Label,
+  PaginatedRecipesResult,
   PublicSharedRecipe,
   RecipeDetail,
   RecipeNote,
@@ -91,11 +92,11 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(
+async function requestRaw(
   path: string,
   options: RequestInit = {},
   retryOn401 = true
-): Promise<T> {
+): Promise<Response> {
   const headers = new Headers(options.headers);
   const token = getStoredToken();
   if (token) {
@@ -118,7 +119,7 @@ async function request<T>(
   if (resp.status === 401 && retryOn401 && !path.startsWith("/auth/")) {
     const newToken = await tryRefreshAccessToken();
     if (newToken) {
-      return request<T>(path, options, false);
+      return requestRaw(path, options, false);
     }
   }
 
@@ -135,6 +136,15 @@ async function request<T>(
     throw new ApiError(resp.status, detail);
   }
 
+  return resp;
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  retryOn401 = true
+): Promise<T> {
+  const resp = await requestRaw(path, options, retryOn401);
   if (resp.status === 204) {
     return undefined as T;
   }
@@ -152,6 +162,26 @@ export interface RecipeListParams {
   difficulty?: string;
   max_time?: number;
   min_rating?: number;
+  limit?: number;
+  offset?: number;
+}
+
+function buildRecipeListPath(params: RecipeListParams = {}): string {
+  const sp = new URLSearchParams();
+  if (params.q) sp.set("q", params.q);
+  if (params.status) sp.set("status", params.status);
+  params.label_ids?.forEach((id) => sp.append("label_ids", id));
+  params.equipment_ids?.forEach((id) => sp.append("equipment_ids", id));
+  params.ingredient_ids?.forEach((id) => sp.append("ingredient_ids", id));
+  if (params.ingredient_mode) sp.set("ingredient_mode", params.ingredient_mode);
+  if (params.ignore_pantry_staples) sp.set("ignore_pantry_staples", "true");
+  if (params.difficulty) sp.set("difficulty", params.difficulty);
+  if (params.max_time) sp.set("max_time", String(params.max_time));
+  if (params.min_rating) sp.set("min_rating", String(params.min_rating));
+  if (params.limit != null) sp.set("limit", String(params.limit));
+  if (params.offset != null) sp.set("offset", String(params.offset));
+  const qs = sp.toString();
+  return `/recipes${qs ? `?${qs}` : ""}`;
 }
 
 export const api = {
@@ -254,20 +284,23 @@ export const api = {
   deleteEquipment: (id: string) => request<void>(`/catalog/equipment/${id}`, { method: "DELETE" }),
 
   // Recipes
-  listRecipes: (params: RecipeListParams = {}) => {
-    const sp = new URLSearchParams();
-    if (params.q) sp.set("q", params.q);
-    if (params.status) sp.set("status", params.status);
-    params.label_ids?.forEach((id) => sp.append("label_ids", id));
-    params.equipment_ids?.forEach((id) => sp.append("equipment_ids", id));
-    params.ingredient_ids?.forEach((id) => sp.append("ingredient_ids", id));
-    if (params.ingredient_mode) sp.set("ingredient_mode", params.ingredient_mode);
-    if (params.ignore_pantry_staples) sp.set("ignore_pantry_staples", "true");
-    if (params.difficulty) sp.set("difficulty", params.difficulty);
-    if (params.max_time) sp.set("max_time", String(params.max_time));
-    if (params.min_rating) sp.set("min_rating", String(params.min_rating));
-    const qs = sp.toString();
-    return request<RecipeSummary[]>(`/recipes${qs ? `?${qs}` : ""}`);
+  listRecipes: (params: RecipeListParams = {}) =>
+    request<RecipeSummary[]>(buildRecipeListPath(params)),
+
+  listRecipesPage: async (params: RecipeListParams = {}): Promise<PaginatedRecipesResult> => {
+    const resp = await requestRaw(buildRecipeListPath(params));
+    const items: RecipeSummary[] = await resp.json();
+    const limit = parseInt(resp.headers.get("X-Limit") ?? "", 10) || (params.limit ?? 50);
+    const offset = parseInt(resp.headers.get("X-Offset") ?? "", 10) || (params.offset ?? 0);
+    const rawTotal = resp.headers.get("X-Total-Count");
+    const totalCount =
+      rawTotal != null && rawTotal !== ""
+        ? parseInt(rawTotal, 10)
+        : offset + items.length;
+    const hasMoreHeader = resp.headers.get("X-Has-More");
+    const hasMore =
+      hasMoreHeader != null ? hasMoreHeader === "true" : offset + items.length < totalCount;
+    return { items, totalCount, limit, offset, hasMore };
   },
   getRecipe: (id: string) => request<RecipeDetail>(`/recipes/${id}`),
   createRecipe: (payload: RecipePayload) =>

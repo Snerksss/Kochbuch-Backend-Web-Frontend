@@ -4,8 +4,8 @@ import re
 from difflib import SequenceMatcher
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -315,6 +315,7 @@ def _sync_relations(
 
 @router.get("", response_model=list[RecipeSummaryResponse])
 async def list_recipes(
+    response: Response,
     q: str | None = Query(default=None, max_length=200),
     status_filter: Literal["published", "draft", "all"] = Query(default="published", alias="status"),
     label_ids: list[str] | None = Query(default=None),
@@ -325,6 +326,8 @@ async def list_recipes(
     difficulty: Literal["easy", "medium", "hard"] | None = Query(default=None),
     max_time: int | None = Query(default=None, ge=1),
     min_rating: float | None = Query(default=None, ge=1, le=5),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
     household: Household = Depends(get_current_household),
     db: AsyncSession = Depends(get_db),
@@ -333,7 +336,7 @@ async def list_recipes(
         select(Recipe)
         .options(*_recipe_load_options())
         .where(Recipe.household_id == household.id)
-        .order_by(Recipe.updated_at.desc())
+        .order_by(func.lower(Recipe.title).asc(), Recipe.id.asc())
     )
     if status_filter != "all":
         stmt = stmt.where(Recipe.status == status_filter)
@@ -398,9 +401,20 @@ async def list_recipes(
         scored.append((score, recipe))
 
     if q and q.strip():
-        scored.sort(key=lambda pair: (-pair[0], -pair[1].updated_at.timestamp()))
+        scored.sort(key=lambda pair: (-pair[0], pair[1].title.lower(), pair[1].id))
+    else:
+        scored.sort(key=lambda pair: (pair[1].title.lower(), pair[1].id))
 
-    return [_to_summary(recipe, user.id) for _, recipe in scored]
+    total_count = len(scored)
+    page_items = scored[offset : offset + limit]
+    has_more = offset + len(page_items) < total_count
+
+    response.headers["X-Total-Count"] = str(total_count)
+    response.headers["X-Limit"] = str(limit)
+    response.headers["X-Offset"] = str(offset)
+    response.headers["X-Has-More"] = "true" if has_more else "false"
+
+    return [_to_summary(recipe, user.id) for _, recipe in page_items]
 
 
 @router.get("/{recipe_id}", response_model=RecipeDetailResponse)

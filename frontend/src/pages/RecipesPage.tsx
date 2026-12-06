@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   Clock,
   Dices,
   FileEdit,
   Filter,
+  Loader2,
   Plus,
   Search,
   SlidersHorizontal,
@@ -27,10 +28,20 @@ import {
   getImageUrl,
 } from "../utils/format";
 
+const PAGE_SIZE_KEY = "rezepte_page_size";
+const PAGE_SIZE_OPTIONS = [12, 24, 50, 100] as const;
+
+function getInitialPageSize(): number {
+  const raw = localStorage.getItem(PAGE_SIZE_KEY);
+  const parsed = raw ? parseInt(raw, 10) : NaN;
+  return PAGE_SIZE_OPTIONS.includes(parsed as (typeof PAGE_SIZE_OPTIONS)[number]) ? parsed : 50;
+}
+
 export function RecipesPage() {
   const navigate = useNavigate();
   const { activeHousehold } = useAuth();
 
+  const [pageSize, setPageSize] = useState<number>(getInitialPageSize);
   const [search, setSearch] = useState("");
   const [statusTab, setStatusTab] = useState<RecipeStatus>("published");
   const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
@@ -88,11 +99,36 @@ export function RecipesPage() {
     ]
   );
 
-  const { data: recipes = [], isLoading } = useQuery({
-    queryKey: ["recipes", queryParams],
-    queryFn: () => api.listRecipes(queryParams),
+  const {
+    data: recipePages,
+    isLoading,
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+  } = useInfiniteQuery({
+    queryKey: ["recipes", queryParams, pageSize],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      api.listRecipesPage({
+        ...queryParams,
+        limit: pageSize,
+        offset: pageParam,
+      }),
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore ? lastPage.offset + lastPage.items.length : undefined,
     enabled: Boolean(activeHousehold?.id),
   });
+
+  const recipes = useMemo(
+    () => recipePages?.pages.flatMap((p) => p.items) ?? [],
+    [recipePages]
+  );
+  const totalCount = recipePages?.pages[0]?.totalCount ?? recipes.length;
+
+  const handlePageSizeChange = (nextSize: number) => {
+    setPageSize(nextSize);
+    localStorage.setItem(PAGE_SIZE_KEY, String(nextSize));
+  };
 
   const activeFilterCount =
     selectedLabels.length +
@@ -526,88 +562,129 @@ export function RecipesPage() {
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {recipes.map((recipe) => (
-              <Link
-                key={recipe.id}
-                to={`/recipes/${recipe.id}`}
-                className="group flex flex-col overflow-hidden rounded-3xl bg-white border border-stone-200/90 shadow-2xs hover:shadow-lg hover:-translate-y-0.5 transition-all"
-              >
-                <div className="relative h-44 w-full overflow-hidden bg-gradient-to-br from-orange-100 to-amber-50 dark:from-orange-950/60 dark:to-amber-950/40">
-                  {recipe.cover_image_id ? (
-                    <img
-                      src={getImageUrl(recipe.cover_image_id, "medium")}
-                      alt={recipe.title}
-                      loading="lazy"
-                      className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-orange-300">
-                      <UtensilsCrossed className="h-12 w-12" />
-                    </div>
-                  )}
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-stone-500">
+              <span>
+                Zeige <strong className="text-stone-800">{recipes.length}</strong> von{" "}
+                <strong className="text-stone-800">{totalCount}</strong>{" "}
+                {totalCount === 1 ? "Rezept" : "Rezepten"} (A–Z)
+              </span>
+              <label className="inline-flex items-center gap-2 font-medium">
+                <span>Pro Seite:</span>
+                <select
+                  value={pageSize}
+                  onChange={(e) => handlePageSizeChange(parseInt(e.target.value, 10))}
+                  aria-label="Rezepte pro Seite"
+                  className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 focus:border-orange-500 focus:outline-none"
+                >
+                  {PAGE_SIZE_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
 
-                  <div className="absolute left-3 top-3 flex items-center gap-1.5">
-                    <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold backdrop-blur-sm ${difficultyBadgeClass(
-                        recipe.difficulty
-                      )}`}
-                    >
-                      {difficultyLabel(recipe.difficulty)}
-                    </span>
-                    {recipe.status === "draft" && (
-                      <span className="rounded-full bg-stone-900/80 px-2.5 py-0.5 text-[11px] font-bold text-white">
-                        Entwurf
-                      </span>
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+              {recipes.map((recipe) => (
+                <Link
+                  key={recipe.id}
+                  to={`/recipes/${recipe.id}`}
+                  className="group flex flex-col overflow-hidden rounded-3xl bg-white border border-stone-200/90 shadow-2xs hover:shadow-lg hover:-translate-y-0.5 transition-all"
+                >
+                  <div className="relative h-44 w-full overflow-hidden bg-gradient-to-br from-orange-100 to-amber-50 dark:from-orange-950/60 dark:to-amber-950/40">
+                    {recipe.cover_image_id ? (
+                      <img
+                        src={getImageUrl(recipe.cover_image_id, "medium")}
+                        alt={recipe.title}
+                        loading="lazy"
+                        className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-orange-300">
+                        <UtensilsCrossed className="h-12 w-12" />
+                      </div>
                     )}
-                  </div>
 
-                  {recipe.total_time_minutes != null && recipe.total_time_minutes > 0 && (
-                    <span className="absolute right-3 bottom-3 inline-flex items-center gap-1 rounded-full bg-stone-900/75 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur-xs">
-                      <Clock className="h-3 w-3" />
-                      {formatDuration(recipe.total_time_minutes)}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex flex-1 flex-col p-4">
-                  <h3 className="text-base font-bold text-stone-900 group-hover:text-orange-700 transition line-clamp-1">
-                    {recipe.title}
-                  </h3>
-                  {recipe.description && (
-                    <p className="mt-1 text-xs text-stone-500 line-clamp-2">{recipe.description}</p>
-                  )}
-
-                  <div className="mt-3 flex flex-wrap gap-1.5">
-                    {recipe.labels.slice(0, 3).map((lbl) => (
+                    <div className="absolute left-3 top-3 flex items-center gap-1.5">
                       <span
-                        key={lbl.id}
-                        className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold text-white"
-                        style={{ backgroundColor: lbl.color }}
+                        className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold backdrop-blur-sm ${difficultyBadgeClass(
+                          recipe.difficulty
+                        )}`}
                       >
-                        {lbl.name}
+                        {difficultyLabel(recipe.difficulty)}
                       </span>
-                    ))}
-                    {recipe.labels.length > 3 && (
-                      <span className="text-[11px] font-medium text-stone-400">
-                        +{recipe.labels.length - 3}
+                      {recipe.status === "draft" && (
+                        <span className="rounded-full bg-stone-900/80 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                          Entwurf
+                        </span>
+                      )}
+                    </div>
+
+                    {recipe.total_time_minutes != null && recipe.total_time_minutes > 0 && (
+                      <span className="absolute right-3 bottom-3 inline-flex items-center gap-1 rounded-full bg-stone-900/75 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur-xs">
+                        <Clock className="h-3 w-3" />
+                        {formatDuration(recipe.total_time_minutes)}
                       </span>
                     )}
                   </div>
 
-                  <div className="mt-auto pt-3 flex items-center justify-between border-t border-stone-100 text-xs text-stone-500">
-                    <span>
-                      {formatAmount(recipe.yield_value)} {recipe.yield_unit}
-                    </span>
-                    <StarRating
-                      value={recipe.average_rating}
-                      count={recipe.rating_count}
-                      size="sm"
-                    />
+                  <div className="flex flex-1 flex-col p-4">
+                    <h3 className="text-base font-bold text-stone-900 group-hover:text-orange-700 transition line-clamp-1">
+                      {recipe.title}
+                    </h3>
+                    {recipe.description && (
+                      <p className="mt-1 text-xs text-stone-500 line-clamp-2">{recipe.description}</p>
+                    )}
+
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {recipe.labels.slice(0, 3).map((lbl) => (
+                        <span
+                          key={lbl.id}
+                          className="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold text-white"
+                          style={{ backgroundColor: lbl.color }}
+                        >
+                          {lbl.name}
+                        </span>
+                      ))}
+                      {recipe.labels.length > 3 && (
+                        <span className="text-[11px] font-medium text-stone-400">
+                          +{recipe.labels.length - 3}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-auto pt-3 flex items-center justify-between border-t border-stone-100 text-xs text-stone-500">
+                      <span>
+                        {formatAmount(recipe.yield_value)} {recipe.yield_unit}
+                      </span>
+                      <StarRating
+                        value={recipe.average_rating}
+                        count={recipe.rating_count}
+                        size="sm"
+                      />
+                    </div>
                   </div>
-                </div>
-              </Link>
-            ))}
+                </Link>
+              ))}
+            </div>
+
+            {hasNextPage && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  disabled={isFetchingNextPage}
+                  onClick={() => fetchNextPage()}
+                  className="inline-flex items-center gap-2 rounded-2xl border border-stone-300 bg-white px-6 py-2.5 text-sm font-bold text-stone-800 shadow-2xs hover:bg-stone-100 disabled:opacity-50 transition cursor-pointer"
+                >
+                  {isFetchingNextPage && <Loader2 className="h-4 w-4 animate-spin text-orange-600" />}
+                  {isFetchingNextPage
+                    ? "Lädt weitere Rezepte..."
+                    : `Mehr laden (noch ${Math.max(0, totalCount - recipes.length)} weitere)`}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

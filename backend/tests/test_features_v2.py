@@ -647,7 +647,17 @@ async def test_bulk_zip_import_duplicate_detection_ignoring_images_and_selective
     assert len(d1["added_recipes"]) == 2
     assert d1["skipped_duplicates"] == []
 
-    # 2. Re-import exact same ZIP -> both skipped, 0 images uploaded
+    # 2. Publish recipe_b (was draft) and re-import exact same ZIP -> both still skipped!
+    draft_recipe_id = next(
+        r["recipe_id"] for r in d1["added_recipes"] if r["title"] == "Ofengemüse"
+    )
+    pub_resp = await client.put(
+        f"/api/v1/recipes/{draft_recipe_id}",
+        json={"status": "published"},
+        headers=h,
+    )
+    assert pub_resp.status_code == 200
+
     res2 = await client.post(
         "/api/v1/cookbook/import/zip",
         files={"file": ("import1.zip", zip1, "application/zip")},
@@ -718,3 +728,56 @@ async def test_bulk_zip_import_duplicate_detection_ignoring_images_and_selective
 
     all_recipes = (await client.get("/api/v1/recipes?status=all", headers=h)).json()
     assert len(all_recipes) == 5
+
+
+@pytest.mark.asyncio
+async def test_recipes_alphabetical_sorting_and_pagination_headers(client: AsyncClient) -> None:
+    u = await _register_user(client, "paging@example.com", "Pager")
+    h = {"Authorization": f"Bearer {u['access_token']}"}
+
+    titles = ["Zucchini-Pfanne", "Apfelkuchen", "apfelmus", "Brot", "Currywurst"]
+    for t in titles:
+        resp = await client.post(
+            "/api/v1/recipes",
+            json={"title": t, "status": "published", "ingredients": [], "steps": []},
+            headers=h,
+        )
+        assert resp.status_code == 201
+
+    # Default request (legacy compatible JSON array, max 50, sorted A-Z case-insensitive)
+    def_resp = await client.get("/api/v1/recipes", headers=h)
+    assert def_resp.status_code == 200
+    assert def_resp.headers["X-Total-Count"] == "5"
+    assert def_resp.headers["X-Limit"] == "50"
+    assert def_resp.headers["X-Offset"] == "0"
+    assert def_resp.headers["X-Has-More"] == "false"
+    assert [r["title"] for r in def_resp.json()] == [
+        "Apfelkuchen",
+        "apfelmus",
+        "Brot",
+        "Currywurst",
+        "Zucchini-Pfanne",
+    ]
+
+    # Paginated slices with limit=2
+    p1 = await client.get("/api/v1/recipes?limit=2&offset=0", headers=h)
+    assert p1.status_code == 200
+    assert p1.headers["X-Total-Count"] == "5"
+    assert p1.headers["X-Limit"] == "2"
+    assert p1.headers["X-Offset"] == "0"
+    assert p1.headers["X-Has-More"] == "true"
+    assert [r["title"] for r in p1.json()] == ["Apfelkuchen", "apfelmus"]
+
+    p2 = await client.get("/api/v1/recipes?limit=2&offset=2", headers=h)
+    assert p2.status_code == 200
+    assert p2.headers["X-Has-More"] == "true"
+    assert [r["title"] for r in p2.json()] == ["Brot", "Currywurst"]
+
+    p3 = await client.get("/api/v1/recipes?limit=2&offset=4", headers=h)
+    assert p3.status_code == 200
+    assert p3.headers["X-Has-More"] == "false"
+    assert [r["title"] for r in p3.json()] == ["Zucchini-Pfanne"]
+
+    # Bounds validation
+    assert (await client.get("/api/v1/recipes?limit=0", headers=h)).status_code == 422
+    assert (await client.get("/api/v1/recipes?limit=201", headers=h)).status_code == 422

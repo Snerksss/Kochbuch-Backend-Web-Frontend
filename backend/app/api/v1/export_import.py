@@ -150,7 +150,6 @@ def _canonical_recipe_fingerprint(
     *,
     title: str,
     description: str | None,
-    status_val: str,
     yield_type: str,
     yield_value: float,
     yield_unit: str,
@@ -166,7 +165,7 @@ def _canonical_recipe_fingerprint(
 ) -> str:
     """
     Build a deterministic SHA-256 fingerprint of a recipe's 1:1 content
-    (explicitly ignoring cover/step images, DB IDs, timestamps, ratings, and notes).
+    (explicitly ignoring cover/step images, status draft/published, DB IDs, timestamps, ratings, and notes).
     """
     if time_mode == "auto":
         step_times = [s["duration_minutes"] for s in steps if s["duration_minutes"] is not None]
@@ -180,7 +179,6 @@ def _canonical_recipe_fingerprint(
     payload = {
         "title": title.strip(),
         "description": (description or "").strip(),
-        "status": status_val,
         "yield_type": yield_type,
         "yield_value": round(float(yield_value), 4),
         "yield_unit": yield_unit.strip(),
@@ -244,7 +242,6 @@ def _fingerprint_existing_recipe(recipe: Recipe) -> str:
     return _canonical_recipe_fingerprint(
         title=recipe.title,
         description=recipe.description,
-        status_val=recipe.status,
         yield_type=recipe.yield_type,
         yield_value=recipe.yield_value,
         yield_unit=recipe.yield_unit,
@@ -306,7 +303,6 @@ def _fingerprint_export_recipe(r_in: ExportRecipe) -> str:
     return _canonical_recipe_fingerprint(
         title=r_in.title,
         description=r_in.description,
-        status_val=r_in.status,
         yield_type=r_in.yield_type,
         yield_value=r_in.yield_value,
         yield_unit=r_in.yield_unit,

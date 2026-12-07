@@ -18,6 +18,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { api } from "../api/client";
+import { BrandLogo } from "../components/BrandLogo";
 import { StepTextRenderer } from "../components/StepTextRenderer";
 import { useTheme } from "../context/ThemeContext";
 import {
@@ -82,9 +83,7 @@ export function SharedRecipePage() {
             to="/"
             className="flex items-center gap-2.5 text-orange-700 dark:text-orange-400 hover:opacity-90"
           >
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-sm">
-              <ChefHat className="h-5 w-5" />
-            </div>
+            <BrandLogo size="sm" />
             <div>
               <span className="text-base font-bold tracking-tight block leading-tight">
                 Küchenbuch

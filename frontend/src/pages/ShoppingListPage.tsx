@@ -5,17 +5,19 @@ import {
   Check,
   CheckCheck,
   Loader2,
+  Pencil,
   Plus,
   ShoppingCart,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../api/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Layout } from "../components/Layout";
 import { NewIngredientModal } from "../components/NewIngredientModal";
 import { useAuth } from "../context/AuthContext";
-import type { Ingredient, ShoppingListItem } from "../types";
+import type { Ingredient, ShoppingListItem, ShoppingListResponse } from "../types";
 import { formatAmount } from "../utils/format";
 
 export function ShoppingListPage() {
@@ -33,10 +35,21 @@ export function ShoppingListPage() {
   const [newIngModalOpen, setNewIngModalOpen] = useState(false);
   const [pendingAddAfterWizard, setPendingAddAfterWizard] = useState(false);
 
+  // Inline edit state
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editAmount, setEditAmount] = useState("");
+  const [editUnit, setEditUnit] = useState("");
+  const [editNote, setEditNote] = useState("");
+
+  const listQueryKey = ["shopping-list", activeHousehold?.id] as const;
+
   const { data: listData, isLoading } = useQuery({
-    queryKey: ["shopping-list", activeHousehold?.id],
+    queryKey: listQueryKey,
     queryFn: api.getShoppingList,
     enabled: Boolean(activeHousehold?.id),
+    refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   });
 
   const { data: catalogIngredients = [] } = useQuery({
@@ -62,17 +75,101 @@ export function ShoppingListPage() {
   const toggleMutation = useMutation({
     mutationFn: ({ id, is_checked }: { id: string; is_checked: boolean }) =>
       api.updateShoppingItem(id, { is_checked }),
-    onSuccess: () => {
+    onMutate: async ({ id, is_checked }) => {
+      await queryClient.cancelQueries({ queryKey: listQueryKey });
+      const previous = queryClient.getQueryData<ShoppingListResponse>(listQueryKey);
+      if (previous) {
+        const nextItems = previous.items.map((item) =>
+          item.id === id ? { ...item, is_checked } : item
+        );
+        const checkedCount = nextItems.filter((i) => i.is_checked).length;
+        queryClient.setQueryData<ShoppingListResponse>(listQueryKey, {
+          items: nextItems,
+          checked_count: checkedCount,
+          unchecked_count: nextItems.length - checkedCount,
+        });
+      }
+      return { previous };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.previous) {
+        queryClient.setQueryData(listQueryKey, ctx.previous);
+      }
+    },
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["shopping-list"] });
     },
   });
 
+  const updateItemMutation = useMutation({
+    mutationFn: ({
+      id,
+      body,
+    }: {
+      id: string;
+      body: { custom_name?: string; amount?: number; unit?: string; note?: string };
+    }) => api.updateShoppingItem(id, body),
+    onSuccess: () => {
+      setEditingItemId(null);
+      queryClient.invalidateQueries({ queryKey: ["shopping-list"] });
+    },
+    onError: (err) =>
+      setError(err instanceof Error ? err.message : "Eintrag konnte nicht aktualisiert werden"),
+  });
+
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.deleteShoppingItem(id),
-    onSuccess: () => {
+    onMutate: async (id) => {
+      await queryClient.cancelQueries({ queryKey: listQueryKey });
+      const previous = queryClient.getQueryData<ShoppingListResponse>(listQueryKey);
+      if (previous) {
+        const nextItems = previous.items.filter((item) => item.id !== id);
+        const checkedCount = nextItems.filter((i) => i.is_checked).length;
+        queryClient.setQueryData<ShoppingListResponse>(listQueryKey, {
+          items: nextItems,
+          checked_count: checkedCount,
+          unchecked_count: nextItems.length - checkedCount,
+        });
+      }
+      return { previous };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.previous) {
+        queryClient.setQueryData(listQueryKey, ctx.previous);
+      }
+    },
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["shopping-list"] });
     },
   });
+
+  const startEditItem = (item: ShoppingListItem) => {
+    setEditingItemId(item.id);
+    setEditName(item.display_name);
+    setEditAmount(item.amount != null ? String(item.amount) : "");
+    setEditUnit(item.unit ?? "");
+    setEditNote(item.note ?? "");
+    setError(null);
+  };
+
+  const saveEditItem = (item: ShoppingListItem) => {
+    const body: { custom_name?: string; amount?: number; unit?: string; note?: string } = {
+      unit: editUnit.trim(),
+      note: editNote.trim(),
+    };
+    if (item.ingredient_id == null && editName.trim()) {
+      body.custom_name = editName.trim();
+    }
+    if (editAmount.trim()) {
+      const parsed = parseFloat(editAmount.trim().replace(",", "."));
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        setError("Bitte eine gültige Menge > 0 eingeben.");
+        return;
+      }
+      body.amount = parsed;
+    }
+    updateItemMutation.mutate({ id: item.id, body });
+  };
 
   const clearCheckedMutation = useMutation({
     mutationFn: api.clearCheckedShoppingItems,
@@ -365,51 +462,133 @@ export function ShoppingListPage() {
                   </span>
                 </div>
                 <ul className="divide-y divide-stone-100">
-                  {group.items.map((item) => (
-                    <li
-                      key={item.id}
-                      className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          toggleMutation.mutate({ id: item.id, is_checked: !item.is_checked })
-                        }
-                        className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer group"
+                  {group.items.map((item) => {
+                    const isEditing = editingItemId === item.id;
+                    if (isEditing) {
+                      return (
+                        <li key={item.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                            {item.ingredient_id == null ? (
+                              <input
+                                type="text"
+                                value={editName}
+                                onChange={(e) => setEditName(e.target.value)}
+                                placeholder="Artikelname"
+                                className="sm:col-span-4 rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm focus:border-orange-500 focus:outline-none"
+                              />
+                            ) : (
+                              <div className="sm:col-span-4 flex items-center text-sm font-semibold text-stone-900">
+                                {item.display_name}
+                              </div>
+                            )}
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={editAmount}
+                              onChange={(e) => setEditAmount(e.target.value)}
+                              placeholder="Menge"
+                              className="sm:col-span-2 rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm focus:border-orange-500 focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={editUnit}
+                              onChange={(e) => setEditUnit(e.target.value)}
+                              placeholder="Einheit"
+                              className="sm:col-span-2 rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm focus:border-orange-500 focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={editNote}
+                              onChange={(e) => setEditNote(e.target.value)}
+                              placeholder="Notiz"
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  saveEditItem(item);
+                                }
+                                if (e.key === "Escape") setEditingItemId(null);
+                              }}
+                              className="sm:col-span-4 rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm focus:border-orange-500 focus:outline-none"
+                            />
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setEditingItemId(null)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs font-semibold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Abbrechen
+                            </button>
+                            <button
+                              type="button"
+                              disabled={updateItemMutation.isPending}
+                              onClick={() => saveEditItem(item)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-orange-600 px-3 py-1 text-xs font-semibold text-white hover:bg-orange-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              Speichern
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    }
+                    return (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
                       >
-                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-2 border-stone-300 group-hover:border-orange-500 transition" />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-baseline gap-2">
-                            {item.amount != null && (
-                              <span className="text-sm font-bold text-orange-700">
-                                {formatAmount(item.amount)} {item.unit ?? ""}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            toggleMutation.mutate({ id: item.id, is_checked: !item.is_checked })
+                          }
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer group"
+                        >
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-2 border-stone-300 group-hover:border-orange-500 transition" />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-baseline gap-2">
+                              {item.amount != null && (
+                                <span className="text-sm font-bold text-orange-700">
+                                  {formatAmount(item.amount)} {item.unit ?? ""}
+                                </span>
+                              )}
+                              <span className="text-sm font-semibold text-stone-900">
+                                {item.display_name}
+                              </span>
+                              {item.note && (
+                                <span className="text-xs text-stone-500">({item.note})</span>
+                              )}
+                            </div>
+                            {item.source_recipe_title && (
+                              <span className="block text-[11px] text-stone-400 truncate">
+                                aus: {item.source_recipe_title}
                               </span>
                             )}
-                            <span className="text-sm font-semibold text-stone-900">
-                              {item.display_name}
-                            </span>
-                            {item.note && (
-                              <span className="text-xs text-stone-500">({item.note})</span>
-                            )}
                           </div>
-                          {item.source_recipe_title && (
-                            <span className="block text-[11px] text-stone-400 truncate">
-                              aus: {item.source_recipe_title}
-                            </span>
-                          )}
-                        </div>
-                      </button>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={() => deleteMutation.mutate(item.id)}
-                        className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer shrink-0"
-                        title="Eintrag entfernen"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </li>
-                  ))}
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startEditItem(item)}
+                            className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 cursor-pointer"
+                            title="Eintrag bearbeiten"
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteMutation.mutate(item.id)}
+                            className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                            title="Eintrag entfernen"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             ))}

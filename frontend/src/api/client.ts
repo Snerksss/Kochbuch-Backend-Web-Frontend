@@ -29,19 +29,14 @@ import type {
 } from "../types";
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
-const ACCESS_TOKEN_KEY = "rezepte_access_token";
+const LEGACY_ACCESS_TOKEN_KEY = "rezepte_access_token";
 const HOUSEHOLD_ID_KEY = "rezepte_household_id";
 
-export function getStoredToken(): string | null {
-  return localStorage.getItem(ACCESS_TOKEN_KEY);
-}
-
-export function setStoredToken(token: string | null): void {
-  if (token) {
-    localStorage.setItem(ACCESS_TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(ACCESS_TOKEN_KEY);
-  }
+// Remove any legacy access token previously stored in localStorage; web auth relies on HttpOnly cookies.
+try {
+  localStorage.removeItem(LEGACY_ACCESS_TOKEN_KEY);
+} catch {
+  // ignore storage access errors
 }
 
 export function getStoredHouseholdId(): string | null {
@@ -56,9 +51,9 @@ export function setStoredHouseholdId(id: string | null): void {
   }
 }
 
-let refreshPromise: Promise<string | null> | null = null;
+let refreshPromise: Promise<boolean> | null = null;
 
-async function tryRefreshAccessToken(): Promise<string | null> {
+async function tryRefreshAccessToken(): Promise<boolean> {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
     try {
@@ -68,20 +63,20 @@ async function tryRefreshAccessToken(): Promise<string | null> {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
       });
-      if (!resp.ok) {
-        setStoredToken(null);
-        return null;
-      }
-      const data: TokenResponse = await resp.json();
-      setStoredToken(data.access_token);
-      return data.access_token;
+      return resp.ok;
     } catch {
-      return null;
+      return false;
     } finally {
       refreshPromise = null;
     }
   })();
   return refreshPromise;
+}
+
+const NO_REFRESH_PATHS = ["/auth/login", "/auth/register", "/auth/refresh", "/auth/logout"];
+
+function shouldRetryWithRefresh(path: string): boolean {
+  return !NO_REFRESH_PATHS.some((prefix) => path.startsWith(prefix));
 }
 
 export class ApiError extends Error {
@@ -98,10 +93,6 @@ async function requestRaw(
   retryOn401 = true
 ): Promise<Response> {
   const headers = new Headers(options.headers);
-  const token = getStoredToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
   const hhId = getStoredHouseholdId();
   if (hhId) {
     headers.set("X-Household-Id", hhId);
@@ -116,9 +107,9 @@ async function requestRaw(
     credentials: "include",
   });
 
-  if (resp.status === 401 && retryOn401 && !path.startsWith("/auth/")) {
-    const newToken = await tryRefreshAccessToken();
-    if (newToken) {
+  if (resp.status === 401 && retryOn401 && shouldRetryWithRefresh(path)) {
+    const refreshed = await tryRefreshAccessToken();
+    if (refreshed) {
       return requestRaw(path, options, false);
     }
   }
@@ -151,6 +142,14 @@ async function request<T>(
   return resp.json() as Promise<T>;
 }
 
+export type RecipeSortOption =
+  | "title_asc"
+  | "title_desc"
+  | "newest"
+  | "rating_desc"
+  | "time_asc"
+  | "last_cooked";
+
 export interface RecipeListParams {
   q?: string;
   status?: "published" | "draft" | "all";
@@ -162,6 +161,7 @@ export interface RecipeListParams {
   difficulty?: string;
   max_time?: number;
   min_rating?: number;
+  sort?: RecipeSortOption;
   limit?: number;
   offset?: number;
 }
@@ -178,6 +178,7 @@ function buildRecipeListPath(params: RecipeListParams = {}): string {
   if (params.difficulty) sp.set("difficulty", params.difficulty);
   if (params.max_time) sp.set("max_time", String(params.max_time));
   if (params.min_rating) sp.set("min_rating", String(params.min_rating));
+  if (params.sort) sp.set("sort", params.sort);
   if (params.limit != null) sp.set("limit", String(params.limit));
   if (params.offset != null) sp.set("offset", String(params.offset));
   const qs = sp.toString();
@@ -436,20 +437,7 @@ export const api = {
 
   // Cookbook Export & Import
   downloadCookbookFile: async (type: "pdf" | "zip"): Promise<{ blob: Blob; filename: string }> => {
-    const headers = new Headers();
-    const token = getStoredToken();
-    if (token) headers.set("Authorization", `Bearer ${token}`);
-    const hhId = getStoredHouseholdId();
-    if (hhId) headers.set("X-Household-Id", hhId);
-
-    const resp = await fetch(`${API_BASE}/api/v1/cookbook/export/${type}`, {
-      method: "GET",
-      headers,
-      credentials: "include",
-    });
-    if (!resp.ok) {
-      throw new ApiError(resp.status, `Export fehlgeschlagen (${resp.status})`);
-    }
+    const resp = await requestRaw(`/cookbook/export/${type}`, { method: "GET" });
     const cd = resp.headers.get("Content-Disposition") ?? "";
     const match = cd.match(/filename="([^"]+)"/);
     const filename = match?.[1] ?? `kochbuch.${type}`;
@@ -476,23 +464,10 @@ export const api = {
   },
 
   fetchAgentGuide: async (includeCatalog = true): Promise<{ text: string; filename: string }> => {
-    const headers = new Headers();
-    const token = getStoredToken();
-    if (token) headers.set("Authorization", `Bearer ${token}`);
-    const hhId = getStoredHouseholdId();
-    if (hhId) headers.set("X-Household-Id", hhId);
-
-    const resp = await fetch(
-      `${API_BASE}/api/v1/cookbook/agent-guide.md?include_catalog=${includeCatalog ? "true" : "false"}&download=true`,
-      {
-        method: "GET",
-        headers,
-        credentials: "include",
-      }
+    const resp = await requestRaw(
+      `/cookbook/agent-guide.md?include_catalog=${includeCatalog ? "true" : "false"}&download=true`,
+      { method: "GET" }
     );
-    if (!resp.ok) {
-      throw new ApiError(resp.status, `Agent-Anleitung konnte nicht geladen werden (${resp.status})`);
-    }
     const cd = resp.headers.get("Content-Disposition") ?? "";
     const match = cd.match(/filename="([^"]+)"/);
     const filename = match?.[1] ?? "agent-import-guide.md";

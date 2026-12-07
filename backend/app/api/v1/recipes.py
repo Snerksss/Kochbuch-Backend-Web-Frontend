@@ -326,6 +326,9 @@ async def list_recipes(
     difficulty: Literal["easy", "medium", "hard"] | None = Query(default=None),
     max_time: int | None = Query(default=None, ge=1),
     min_rating: float | None = Query(default=None, ge=1, le=5),
+    sort: Literal[
+        "title_asc", "title_desc", "newest", "rating_desc", "time_asc", "last_cooked"
+    ] = Query(default="title_asc"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
@@ -400,10 +403,32 @@ async def list_recipes(
 
         scored.append((score, recipe))
 
+    def _sort_key_for_recipe(r: Recipe):
+        title_l = r.title.lower()
+        if sort == "title_desc":
+            return (title_l, r.id)
+        if sort == "newest":
+            created = r.created_at
+            ts = created.timestamp() if created is not None else 0.0
+            return (-ts, title_l, r.id)
+        if sort == "rating_desc":
+            avg, cnt, _ = _compute_rating_stats(r, user.id)
+            return (0 if avg is not None else 1, -(avg or 0.0), -cnt, title_l, r.id)
+        if sort == "time_asc":
+            total_t = _compute_total_time(r)
+            return (0 if total_t is not None else 1, total_t if total_t is not None else 10**9, title_l, r.id)
+        if sort == "last_cooked":
+            last_cooked, cook_cnt = _compute_cooking_stats(r)
+            ts = last_cooked.timestamp() if last_cooked is not None else 0.0
+            return (0 if last_cooked is not None else 1, -ts, -cook_cnt, title_l, r.id)
+        return (title_l, r.id)
+
     if q and q.strip():
         scored.sort(key=lambda pair: (-pair[0], pair[1].title.lower(), pair[1].id))
+    elif sort == "title_desc":
+        scored.sort(key=lambda pair: (pair[1].title.lower(), pair[1].id), reverse=True)
     else:
-        scored.sort(key=lambda pair: (pair[1].title.lower(), pair[1].id))
+        scored.sort(key=lambda pair: _sort_key_for_recipe(pair[1]))
 
     total_count = len(scored)
     page_items = scored[offset : offset + limit]

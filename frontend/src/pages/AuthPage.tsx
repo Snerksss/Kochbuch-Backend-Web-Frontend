@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { ArrowRight, ChefHat, KeyRound, Loader2, Moon, ShieldCheck, Sun } from "lucide-react";
+import { ArrowRight, KeyRound, Loader2, Moon, ShieldCheck, Sun } from "lucide-react";
 import { api, ApiError } from "../api/client";
+import { BrandLogo } from "../components/BrandLogo";
 import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
 
@@ -96,9 +97,7 @@ export function AuthPage() {
 
       <div className="w-full max-w-md rounded-3xl bg-white dark:bg-stone-900 p-8 shadow-xl border border-stone-200/80 dark:border-stone-800">
         <div className="flex flex-col items-center text-center mb-7">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-md mb-3">
-            <ChefHat className="h-8 w-8" />
-          </div>
+          <BrandLogo size="lg" className="mb-3" />
           <h1 className="text-2xl font-extrabold tracking-tight text-stone-900 dark:text-stone-100">Küchenbuch</h1>
           <p className="text-sm text-stone-500 dark:text-stone-400 mt-1">
             Eure Lieblingsrezepte an einem Ort – zum Kochen, Backen & Entdecken

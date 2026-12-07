@@ -1,9 +1,10 @@
 import React, { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { BookOpen, ChefHat, LogOut, Moon, Plus, ShoppingCart, Sun, Users } from "lucide-react";
+import { BookOpen, LogOut, Moon, Plus, ShoppingCart, Sun, Users } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useTheme } from "../context/ThemeContext";
 import { getImageUrl } from "../utils/format";
+import { BrandLogo } from "./BrandLogo";
 import { RecipeWizardModal } from "./RecipeWizardModal";
 
 interface LayoutProps {
@@ -37,9 +38,7 @@ export function Layout({ children, onNewRecipe }: LayoutProps) {
               to="/"
               className="flex items-center gap-2.5 text-orange-700 dark:text-orange-400 hover:text-orange-800 dark:hover:text-orange-300 transition shrink-0"
             >
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 text-white shadow-sm">
-                <ChefHat className="h-5 w-5" />
-              </div>
+              <BrandLogo size="sm" />
               <span className="text-lg font-bold tracking-tight hidden sm:inline">
                 Küchenbuch
               </span>

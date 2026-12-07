@@ -13,7 +13,8 @@ import {
   UtensilsCrossed,
   X,
 } from "lucide-react";
-import { api } from "../api/client";
+import { api, type RecipeSortOption } from "../api/client";
+import { RecipeImagePlaceholder } from "../components/BrandLogo";
 import { Layout } from "../components/Layout";
 import { RecipeWizardModal } from "../components/RecipeWizardModal";
 import { SpinWheelModal } from "../components/SpinWheelModal";
@@ -29,7 +30,16 @@ import {
 } from "../utils/format";
 
 const PAGE_SIZE_KEY = "rezepte_page_size";
+const SORT_KEY = "rezepte_sort";
 const PAGE_SIZE_OPTIONS = [12, 24, 50, 100] as const;
+const SORT_OPTIONS: { value: RecipeSortOption; label: string }[] = [
+  { value: "title_asc", label: "A–Z" },
+  { value: "title_desc", label: "Z–A" },
+  { value: "newest", label: "Neueste" },
+  { value: "rating_desc", label: "Bestbewertet" },
+  { value: "time_asc", label: "Schnellste" },
+  { value: "last_cooked", label: "Zuletzt gekocht" },
+];
 
 function getInitialPageSize(): number {
   const raw = localStorage.getItem(PAGE_SIZE_KEY);
@@ -37,11 +47,17 @@ function getInitialPageSize(): number {
   return PAGE_SIZE_OPTIONS.includes(parsed as (typeof PAGE_SIZE_OPTIONS)[number]) ? parsed : 50;
 }
 
+function getInitialSort(): RecipeSortOption {
+  const raw = localStorage.getItem(SORT_KEY) as RecipeSortOption | null;
+  return SORT_OPTIONS.some((o) => o.value === raw) ? (raw as RecipeSortOption) : "title_asc";
+}
+
 export function RecipesPage() {
   const navigate = useNavigate();
   const { activeHousehold } = useAuth();
 
   const [pageSize, setPageSize] = useState<number>(getInitialPageSize);
+  const [sort, setSort] = useState<RecipeSortOption>(getInitialSort);
   const [search, setSearch] = useState("");
   const [statusTab, setStatusTab] = useState<RecipeStatus>("published");
   const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
@@ -85,6 +101,7 @@ export function RecipesPage() {
       equipment_ids: selectedEquipment.length ? selectedEquipment : undefined,
       difficulty: difficulty || undefined,
       max_time: maxTime ? parseInt(maxTime, 10) : undefined,
+      sort,
     }),
     [
       search,
@@ -96,6 +113,7 @@ export function RecipesPage() {
       selectedEquipment,
       difficulty,
       maxTime,
+      sort,
     ]
   );
 
@@ -128,6 +146,11 @@ export function RecipesPage() {
   const handlePageSizeChange = (nextSize: number) => {
     setPageSize(nextSize);
     localStorage.setItem(PAGE_SIZE_KEY, String(nextSize));
+  };
+
+  const handleSortChange = (nextSort: RecipeSortOption) => {
+    setSort(nextSort);
+    localStorage.setItem(SORT_KEY, nextSort);
   };
 
   const activeFilterCount =
@@ -567,23 +590,40 @@ export function RecipesPage() {
               <span>
                 Zeige <strong className="text-stone-800">{recipes.length}</strong> von{" "}
                 <strong className="text-stone-800">{totalCount}</strong>{" "}
-                {totalCount === 1 ? "Rezept" : "Rezepten"} (A–Z)
+                {totalCount === 1 ? "Rezept" : "Rezepten"}
               </span>
-              <label className="inline-flex items-center gap-2 font-medium">
-                <span>Pro Seite:</span>
-                <select
-                  value={pageSize}
-                  onChange={(e) => handlePageSizeChange(parseInt(e.target.value, 10))}
-                  aria-label="Rezepte pro Seite"
-                  className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 focus:border-orange-500 focus:outline-none"
-                >
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 font-medium">
+                  <span>Sortieren:</span>
+                  <select
+                    value={sort}
+                    onChange={(e) => handleSortChange(e.target.value as RecipeSortOption)}
+                    aria-label="Rezepte sortieren"
+                    className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 focus:border-orange-500 focus:outline-none"
+                  >
+                    {SORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="inline-flex items-center gap-2 font-medium">
+                  <span>Pro Seite:</span>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => handlePageSizeChange(parseInt(e.target.value, 10))}
+                    aria-label="Rezepte pro Seite"
+                    className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-semibold text-stone-700 focus:border-orange-500 focus:outline-none"
+                  >
                   {PAGE_SIZE_OPTIONS.map((opt) => (
                     <option key={opt} value={opt}>
                       {opt}
                     </option>
                   ))}
-                </select>
-              </label>
+                  </select>
+                </label>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -593,7 +633,7 @@ export function RecipesPage() {
                   to={`/recipes/${recipe.id}`}
                   className="group flex flex-col overflow-hidden rounded-3xl bg-white border border-stone-200/90 shadow-2xs hover:shadow-lg hover:-translate-y-0.5 transition-all"
                 >
-                  <div className="relative h-44 w-full overflow-hidden bg-gradient-to-br from-orange-100 to-amber-50 dark:from-orange-950/60 dark:to-amber-950/40">
+                  <div className="relative h-44 w-full overflow-hidden">
                     {recipe.cover_image_id ? (
                       <img
                         src={getImageUrl(recipe.cover_image_id, "medium")}
@@ -602,9 +642,7 @@ export function RecipesPage() {
                         className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-300"
                       />
                     ) : (
-                      <div className="flex h-full w-full items-center justify-center text-orange-300">
-                        <UtensilsCrossed className="h-12 w-12" />
-                      </div>
+                      <RecipeImagePlaceholder />
                     )}
 
                     <div className="absolute left-3 top-3 flex items-center gap-1.5">

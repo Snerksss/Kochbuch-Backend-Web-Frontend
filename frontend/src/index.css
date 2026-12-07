@@ -247,3 +247,30 @@
 .dark ::-webkit-scrollbar-thumb:hover {
   background: #57534e;
 }
+
+/* Clean print layout for individual recipes */
+@media print {
+  header,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+
+  body,
+  .dark body,
+  .dark .bg-white,
+  .dark .bg-stone-50 {
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  .shadow-xs,
+  .shadow-sm,
+  .shadow-md {
+    box-shadow: none !important;
+  }
+
+  img {
+    break-inside: avoid;
+  }
+}

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AuthContext, get_auth_context, get_current_user
 from app.core.config import settings
+from app.core.rate_limit import rate_limit
 from app.core.security import (
     create_access_token,
     create_registration_token,
@@ -93,7 +94,11 @@ async def _issue_session_tokens(
     )
 
 
-@router.post("/register/validate-key", response_model=ValidateRegistrationKeyResponse)
+@router.post(
+    "/register/validate-key",
+    response_model=ValidateRegistrationKeyResponse,
+    dependencies=[Depends(rate_limit("auth_validate_key", max_requests=10, window_seconds=60))],
+)
 async def validate_registration_key(
     body: ValidateRegistrationKeyRequest,
     db: AsyncSession = Depends(get_db),
@@ -124,7 +129,12 @@ async def validate_registration_key(
     return ValidateRegistrationKeyResponse(registration_token=token, expires_at=expires_at)
 
 
-@router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit("auth_register", max_requests=15, window_seconds=60))],
+)
 async def register(
     body: RegisterRequest,
     request: Request,
@@ -198,7 +208,11 @@ async def register(
     return await _issue_session_tokens(db, user, request, response)
 
 
-@router.post("/login", response_model=TokenResponse)
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    dependencies=[Depends(rate_limit("auth_login", max_requests=15, window_seconds=60))],
+)
 async def login(
     body: LoginRequest,
     request: Request,

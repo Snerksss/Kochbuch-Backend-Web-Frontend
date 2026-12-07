@@ -3,9 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   api,
   getStoredHouseholdId,
-  getStoredToken,
   setStoredHouseholdId,
-  setStoredToken,
 } from "../api/client";
 import type { Household, User } from "../types";
 
@@ -57,16 +55,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     (async () => {
       try {
-        if (getStoredToken()) {
-          const me = await api.me();
-          if (!cancelled) {
-            setUser(me);
-            await loadHouseholds();
-          }
+        const me = await api.me();
+        if (!cancelled) {
+          setUser(me);
+          await loadHouseholds();
         }
       } catch {
         if (!cancelled) {
-          setStoredToken(null);
           setUser(null);
         }
       } finally {
@@ -80,7 +75,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = async (email: string, password: string) => {
     const res = await api.login({ email, password });
-    setStoredToken(res.access_token);
     setUser(res.user);
     await loadHouseholds();
   };
@@ -99,7 +93,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       display_name: displayName,
       household_name: householdName || undefined,
     });
-    setStoredToken(res.access_token);
     setUser(res.user);
     await loadHouseholds();
   };
@@ -110,7 +103,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-    setStoredToken(null);
     setStoredHouseholdId(null);
     setUser(null);
     setHouseholds([]);

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  Bell,
   BookOpen,
   Check,
   ChefHat,
@@ -17,9 +18,11 @@ import {
   Pause,
   Play,
   Plus,
+  Printer,
   RotateCcw,
   Share2,
   ShoppingCart,
+  Sun,
   Timer,
   Trash2,
   Wrench,
@@ -44,6 +47,46 @@ import {
   groupAndSortIngredients,
   groupByGroupName,
 } from "../utils/format";
+
+interface StepTimer {
+  stepId: string;
+  stepIndex: number;
+  stepNumber: number;
+  label: string;
+  remainingSec: number;
+  endsAt: number | null;
+  running: boolean;
+  finished: boolean;
+}
+
+function playTimerChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = [880, 1174.66, 1318.51];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const start = ctx.currentTime + idx * 0.18;
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.22, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.46);
+    });
+    window.setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 1500);
+  } catch {
+    // ignore Web Audio errors on restricted devices
+  }
+}
 
 export function RecipeDetailPage() {
   const { recipeId } = useParams<{ recipeId: string }>();
@@ -70,9 +113,15 @@ export function RecipeDetailPage() {
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingNoteText, setEditingNoteText] = useState("");
 
-  // Built-in step countdown timer
-  const [timerSecondsLeft, setTimerSecondsLeft] = useState<number | null>(null);
-  const [timerRunning, setTimerRunning] = useState(false);
+  // Parallel timestamp-based step timers (persist across step navigation)
+  const [stepTimers, setStepTimers] = useState<Record<string, StepTimer>>({});
+
+  // Local ingredient checklist state (for mise-en-place)
+  const [checkedIngIds, setCheckedIngIds] = useState<Record<string, boolean>>({});
+
+  // Screen Wake Lock state for Cook Mode
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   const { data: recipe, isLoading } = useQuery({
     queryKey: ["recipe", recipeId],
@@ -86,17 +135,103 @@ export function RecipeDetailPage() {
     enabled: Boolean(recipeId) && Boolean(recipe),
   });
 
+  // Acquire & maintain Screen Wake Lock while in Cook Mode
   useEffect(() => {
-    if (!timerRunning || timerSecondsLeft == null) return;
-    if (timerSecondsLeft <= 0) {
-      setTimerRunning(false);
+    if (viewMode !== "cook") {
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      setWakeLockActive(false);
       return;
     }
+
+    let cancelled = false;
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void>; addEventListener?: (e: string, cb: () => void) => void }> };
+        };
+        if (!nav.wakeLock) return;
+        const sentinel = await nav.wakeLock.request("screen");
+        if (cancelled) {
+          sentinel.release().catch(() => {});
+          return;
+        }
+        wakeLockRef.current = sentinel;
+        setWakeLockActive(true);
+        sentinel.addEventListener?.("release", () => {
+          if (!cancelled) setWakeLockActive(false);
+        });
+      } catch {
+        if (!cancelled) setWakeLockActive(false);
+      }
+    };
+
+    requestWakeLock();
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible" && viewMode === "cook") {
+        requestWakeLock();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      setWakeLockActive(false);
+    };
+  }, [viewMode]);
+
+  // Drift-free timestamp ticker for all running step timers
+  const hasRunningTimers = Object.values(stepTimers).some((t) => t.running);
+  useEffect(() => {
+    if (!hasRunningTimers) return;
     const id = window.setInterval(() => {
-      setTimerSecondsLeft((prev) => (prev != null && prev > 0 ? prev - 1 : 0));
-    }, 1000);
+      const now = Date.now();
+      let anyJustFinished = false;
+      setStepTimers((prev) => {
+        let changed = false;
+        const next: Record<string, StepTimer> = {};
+        for (const [k, timer] of Object.entries(prev)) {
+          if (!timer.running || timer.endsAt == null) {
+            next[k] = timer;
+            continue;
+          }
+          const rem = Math.max(0, Math.ceil((timer.endsAt - now) / 1000));
+          if (rem <= 0) {
+            anyJustFinished = true;
+            changed = true;
+            next[k] = {
+              ...timer,
+              remainingSec: 0,
+              endsAt: null,
+              running: false,
+              finished: true,
+            };
+          } else if (rem !== timer.remainingSec) {
+            changed = true;
+            next[k] = { ...timer, remainingSec: rem };
+          } else {
+            next[k] = timer;
+          }
+        }
+        return changed ? next : prev;
+      });
+      if (anyJustFinished) {
+        playTimerChime();
+      }
+    }, 500);
     return () => window.clearInterval(id);
-  }, [timerRunning, timerSecondsLeft]);
+  }, [hasRunningTimers]);
+
+  const toggleCheckedIngredient = useCallback((id: string) => {
+    setCheckedIngIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  }, []);
 
   const rateMutation = useMutation({
     mutationFn: (rating: number) => api.rateRecipe(recipeId!, rating),
@@ -212,22 +347,74 @@ export function RecipeDetailPage() {
     setShoppingModalOpen(true);
   };
 
-  const startStepTimer = (minutes: number) => {
-    setTimerSecondsLeft(minutes * 60);
-    setTimerRunning(true);
+  const startStepTimer = (step: { id: string; step_number: number; title?: string | null }, stepIdx: number, minutes: number) => {
+    const secs = Math.max(1, Math.round(minutes * 60));
+    setStepTimers((prev) => ({
+      ...prev,
+      [step.id]: {
+        stepId: step.id,
+        stepIndex: stepIdx,
+        stepNumber: step.step_number,
+        label: step.title || `Schritt ${step.step_number}`,
+        remainingSec: secs,
+        endsAt: Date.now() + secs * 1000,
+        running: true,
+        finished: false,
+      },
+    }));
+  };
+
+  const toggleStepTimer = (stepId: string) => {
+    setStepTimers((prev) => {
+      const current = prev[stepId];
+      if (!current || current.remainingSec <= 0) return prev;
+      if (current.running) {
+        const rem = current.endsAt
+          ? Math.max(0, Math.ceil((current.endsAt - Date.now()) / 1000))
+          : current.remainingSec;
+        return {
+          ...prev,
+          [stepId]: { ...current, remainingSec: rem, endsAt: null, running: false },
+        };
+      }
+      return {
+        ...prev,
+        [stepId]: {
+          ...current,
+          endsAt: Date.now() + current.remainingSec * 1000,
+          running: true,
+          finished: false,
+        },
+      };
+    });
+  };
+
+  const removeStepTimer = (stepId: string) => {
+    setStepTimers((prev) => {
+      const next = { ...prev };
+      delete next[stepId];
+      return next;
+    });
   };
 
   const formatTimer = (secs: number) => {
-    const m = Math.floor(secs / 60);
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
     const s = secs % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   };
+
+  const activeTimersList = Object.values(stepTimers);
+  const checkedCount = Object.values(checkedIngIds).filter(Boolean).length;
 
   return (
     <Layout>
       <div className="mx-auto max-w-5xl space-y-6">
         {/* Top Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="no-print flex flex-wrap items-center justify-between gap-3">
           <Link
             to="/"
             className="inline-flex items-center gap-1.5 text-sm font-semibold text-stone-600 hover:text-stone-900"
@@ -254,8 +441,6 @@ export function RecipeDetailPage() {
                 disabled={recipe.steps.length === 0}
                 onClick={() => {
                   setCookStepIdx(0);
-                  setTimerSecondsLeft(null);
-                  setTimerRunning(false);
                   setViewMode("cook");
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition cursor-pointer disabled:opacity-40 ${
@@ -284,6 +469,16 @@ export function RecipeDetailPage() {
             >
               <Share2 className="h-4 w-4 text-orange-600" />
               <span className="hidden sm:inline">Teilen</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-white p-2 sm:px-3 sm:py-2 text-xs sm:text-sm font-semibold text-stone-700 hover:bg-stone-100 cursor-pointer"
+              title="Rezept drucken"
+            >
+              <Printer className="h-4 w-4" />
+              <span className="hidden md:inline">Drucken</span>
             </button>
 
             <button
@@ -446,10 +641,19 @@ export function RecipeDetailPage() {
                       type="button"
                       onClick={() => setScaleFactor(1)}
                       title="Originalmenge wiederherstellen"
-                      className="inline-flex items-center gap-1 rounded-xl border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-bold text-orange-700 hover:bg-orange-100 cursor-pointer"
+                      className="no-print inline-flex items-center gap-1 rounded-xl border border-orange-200 bg-orange-50 px-3 py-2 text-xs font-bold text-orange-700 hover:bg-orange-100 cursor-pointer"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       Reset
+                    </button>
+                  )}
+                  {checkedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCheckedIngIds({})}
+                      className="no-print inline-flex items-center gap-1 rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs font-semibold text-stone-600 hover:bg-stone-100 cursor-pointer"
+                    >
+                      Abhaken zurücksetzen ({checkedCount})
                     </button>
                   )}
                 </div>
@@ -467,22 +671,49 @@ export function RecipeDetailPage() {
                       {grp.items.map((ri) => {
                         const scaledAmt = ri.amount * scaleFactor;
                         const isEditing = editingIngId === ri.id;
+                        const isChecked = Boolean(checkedIngIds[ri.id]);
 
                         return (
                           <div
                             key={ri.id}
-                            className="flex items-center justify-between gap-3 rounded-2xl border border-stone-100 bg-stone-50/70 px-4 py-3 hover:border-orange-200 transition"
+                            className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 transition ${
+                              isChecked
+                                ? "border-emerald-200 bg-emerald-50/50 opacity-70"
+                                : "border-stone-100 bg-stone-50/70 hover:border-orange-200"
+                            }`}
                           >
-                            <div className="min-w-0">
-                              <span className="font-semibold text-stone-900">
-                                {ri.ingredient_name}
-                              </span>
-                              {ri.note && (
-                                <span className="ml-1.5 text-xs text-stone-500">({ri.note})</span>
-                              )}
-                              <span className="block text-[11px] text-stone-400">
-                                {getIngredientCategoryLabel(ri.category)}
-                              </span>
+                            <div className="flex items-center gap-3 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => toggleCheckedIngredient(ri.id)}
+                                aria-label={
+                                  isChecked
+                                    ? `${ri.ingredient_name} wieder als offen markieren`
+                                    : `${ri.ingredient_name} abhaken`
+                                }
+                                className={`no-print flex h-5 w-5 shrink-0 items-center justify-center rounded-md border-2 transition cursor-pointer ${
+                                  isChecked
+                                    ? "border-emerald-600 bg-emerald-600 text-white"
+                                    : "border-stone-300 bg-white hover:border-orange-500"
+                                }`}
+                              >
+                                {isChecked && <Check className="h-3.5 w-3.5" />}
+                              </button>
+                              <div className="min-w-0">
+                                <span
+                                  className={`font-semibold ${
+                                    isChecked ? "line-through text-stone-500" : "text-stone-900"
+                                  }`}
+                                >
+                                  {ri.ingredient_name}
+                                </span>
+                                {ri.note && (
+                                  <span className="ml-1.5 text-xs text-stone-500">({ri.note})</span>
+                                )}
+                                <span className="block text-[11px] text-stone-400">
+                                  {getIngredientCategoryLabel(ri.category)}
+                                </span>
+                              </div>
                             </div>
 
                             {isEditing ? (
@@ -779,11 +1010,74 @@ export function RecipeDetailPage() {
                       {activeStep.group_name}
                     </span>
                   )}
+                  {wakeLockActive && (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-200 px-2.5 py-1 text-[11px] font-semibold text-amber-800"
+                      title="Display bleibt im Koch-Modus aktiv"
+                    >
+                      <Sun className="h-3 w-3" />
+                      Bildschirm an
+                    </span>
+                  )}
                 </div>
                 <span className="text-xs font-semibold text-stone-500">
                   Skaliert auf {formatAmount(scaledYield)} {recipe.yield_unit}
                 </span>
               </div>
+
+              {/* Active / Finished Timers Bar across all steps */}
+              {activeTimersList.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-stone-200 bg-stone-50 px-3.5 py-2.5">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 mr-1">
+                    Aktive Timer:
+                  </span>
+                  {activeTimersList.map((t) => (
+                    <div
+                      key={t.stepId}
+                      className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1 text-xs font-bold ${
+                        t.finished
+                          ? "border-emerald-300 bg-emerald-50 text-emerald-800 animate-pulse"
+                          : "border-orange-200 bg-white text-stone-800"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setCookStepIdx(t.stepIndex)}
+                        className="inline-flex items-center gap-1.5 hover:underline cursor-pointer"
+                        title={`Zu Schritt ${t.stepNumber} springen`}
+                      >
+                        {t.finished ? (
+                          <Bell className="h-3.5 w-3.5 text-emerald-600" />
+                        ) : (
+                          <Timer className="h-3.5 w-3.5 text-orange-600" />
+                        )}
+                        <span>S{t.stepNumber}:</span>
+                        <span className="font-mono">
+                          {t.finished ? "Fertig!" : formatTimer(t.remainingSec)}
+                        </span>
+                      </button>
+                      {!t.finished && (
+                        <button
+                          type="button"
+                          onClick={() => toggleStepTimer(t.stepId)}
+                          className="text-stone-500 hover:text-stone-900 cursor-pointer"
+                          title={t.running ? "Pausieren" : "Fortsetzen"}
+                        >
+                          {t.running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => removeStepTimer(t.stepId)}
+                        className="text-stone-400 hover:text-rose-600 cursor-pointer"
+                        title="Timer entfernen"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {/* Progress Bar */}
               <div className="h-2 w-full overflow-hidden rounded-full bg-stone-100">
@@ -828,47 +1122,71 @@ export function RecipeDetailPage() {
               />
 
               {/* Built-in Timer for this step */}
-              {activeStep.duration_minutes != null && activeStep.duration_minutes > 0 && (
-                <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-stone-200 bg-stone-50 p-4">
-                  <Timer className="h-5 w-5 text-orange-600" />
-                  <span className="text-sm font-bold text-stone-800">
-                    Timer: {formatDuration(activeStep.duration_minutes)}
-                  </span>
-                  {timerSecondsLeft != null ? (
-                    <div className="flex items-center gap-2 ml-auto">
-                      <span className="font-mono text-xl font-extrabold text-orange-700">
-                        {formatTimer(timerSecondsLeft)}
-                      </span>
+              {activeStep.duration_minutes != null && activeStep.duration_minutes > 0 && (() => {
+                const currentTimer = stepTimers[activeStep.id];
+                return (
+                  <div
+                    className={`flex flex-wrap items-center gap-3 rounded-2xl border p-4 ${
+                      currentTimer?.finished
+                        ? "border-emerald-300 bg-emerald-50"
+                        : "border-stone-200 bg-stone-50"
+                    }`}
+                  >
+                    {currentTimer?.finished ? (
+                      <Bell className="h-5 w-5 text-emerald-600 animate-bounce" />
+                    ) : (
+                      <Timer className="h-5 w-5 text-orange-600" />
+                    )}
+                    <span className="text-sm font-bold text-stone-800">
+                      {currentTimer?.finished
+                        ? "Timer abgelaufen!"
+                        : `Timer: ${formatDuration(activeStep.duration_minutes)}`}
+                    </span>
+                    {currentTimer ? (
+                      <div className="flex items-center gap-2 ml-auto">
+                        <span
+                          className={`font-mono text-xl font-extrabold ${
+                            currentTimer.finished ? "text-emerald-700" : "text-orange-700"
+                          }`}
+                        >
+                          {formatTimer(currentTimer.remainingSec)}
+                        </span>
+                        {!currentTimer.finished && (
+                          <button
+                            type="button"
+                            onClick={() => toggleStepTimer(activeStep.id)}
+                            className="rounded-xl bg-stone-900 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+                          >
+                            {currentTimer.running ? (
+                              <Pause className="h-4 w-4" />
+                            ) : (
+                              <Play className="h-4 w-4" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => removeStepTimer(activeStep.id)}
+                          className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 cursor-pointer"
+                        >
+                          {currentTimer.finished ? "OK" : "Reset"}
+                        </button>
+                      </div>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => setTimerRunning((r) => !r)}
-                        className="rounded-xl bg-stone-900 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+                        onClick={() =>
+                          startStepTimer(activeStep, cookStepIdx, activeStep.duration_minutes!)
+                        }
+                        className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-orange-600 px-4 py-2 text-xs font-bold text-white hover:bg-orange-700 cursor-pointer"
                       >
-                        {timerRunning ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                        <Play className="h-3.5 w-3.5" />
+                        Timer starten
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTimerRunning(false);
-                          setTimerSecondsLeft(null);
-                        }}
-                        className="rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-xs font-bold text-stone-700 cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => startStepTimer(activeStep.duration_minutes!)}
-                      className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-orange-600 px-4 py-2 text-xs font-bold text-white hover:bg-orange-700 cursor-pointer"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      Timer starten
-                    </button>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Step Images */}
               {activeStep.image_ids.length > 0 && (
@@ -889,11 +1207,7 @@ export function RecipeDetailPage() {
                 <button
                   type="button"
                   disabled={cookStepIdx === 0}
-                  onClick={() => {
-                    setCookStepIdx((i) => Math.max(0, i - 1));
-                    setTimerSecondsLeft(null);
-                    setTimerRunning(false);
-                  }}
+                  onClick={() => setCookStepIdx((i) => Math.max(0, i - 1))}
                   className="inline-flex items-center gap-1.5 rounded-2xl border border-stone-300 bg-white px-5 py-3 text-sm font-bold text-stone-700 hover:bg-stone-100 disabled:opacity-40 cursor-pointer"
                 >
                   <ChevronLeft className="h-5 w-5" />
@@ -903,11 +1217,7 @@ export function RecipeDetailPage() {
                 {cookStepIdx < recipe.steps.length - 1 ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setCookStepIdx((i) => i + 1);
-                      setTimerSecondsLeft(null);
-                      setTimerRunning(false);
-                    }}
+                    onClick={() => setCookStepIdx((i) => i + 1)}
                     className="inline-flex items-center gap-1.5 rounded-2xl bg-orange-600 px-6 py-3 text-sm font-bold text-white shadow-sm hover:bg-orange-700 cursor-pointer"
                   >
                     Nächster Schritt

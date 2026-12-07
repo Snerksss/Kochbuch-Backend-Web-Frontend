@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_household, get_current_user
 from app.api.v1.recipes import _compute_total_time, _load_recipe_or_404, _recipe_load_options, _to_detail
+from app.core.rate_limit import rate_limit
 from app.core.s3 import StorageBackend, get_storage
 from app.db.session import get_db
 from app.models.household import Household
@@ -211,7 +212,11 @@ async def delete_share_link(
 # ---------------- PUBLIC READ-ONLY ENDPOINTS (NO AUTH) ---------------- #
 
 
-@router.get("/share/{token}", response_model=PublicSharedRecipeResponse)
+@router.get(
+    "/share/{token}",
+    response_model=PublicSharedRecipeResponse,
+    dependencies=[Depends(rate_limit("public_share", max_requests=60, window_seconds=60))],
+)
 async def get_public_shared_recipe(
     token: str,
     db: AsyncSession = Depends(get_db),
